@@ -83,24 +83,34 @@ namespace DigitalStorage.Core
             }
         }
 
-        public static List<Thing> GetStacksOfDef(Building_StorageCore core, ThingDef def)
+        public static Dictionary<ThingDef, List<Thing>> GetByDefMap(Building_StorageCore core)
         {
-            if (core == null || def == null)
+            if (core == null)
             {
-                return EmptyList;
+                return null;
             }
             ThingOwner held = core.GetDirectlyHeldThings();
             if (held == null || held.Count == 0)
             {
-                return EmptyList;
+                return null;
             }
             ContainerIndex idx = Indices.GetOrCreateValue(held);
             if (idx.Dirty || idx.IndexedCount != held.Count)
             {
                 idx.Rebuild(held);
             }
+            return idx.ByDef;
+        }
+
+        public static List<Thing> GetStacksOfDef(Building_StorageCore core, ThingDef def)
+        {
+            if (core == null || def == null)
+            {
+                return EmptyList;
+            }
+            Dictionary<ThingDef, List<Thing>> byDef = GetByDefMap(core);
             List<Thing> bucket;
-            return idx.ByDef.TryGetValue(def, out bucket) ? bucket : EmptyList;
+            return (byDef != null && byDef.TryGetValue(def, out bucket)) ? bucket : EmptyList;
         }
 
         public static int CountRawInCore(Building_StorageCore core, ThingDef def)

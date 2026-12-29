@@ -677,52 +677,15 @@ namespace DigitalStorage.AI
                 preferred[i] = t;
             }
 
-            // ② 本图核心存货池，按 def 分组（大堆优先：少一次两堆拼）。
-            //    这是"补料"的候选面 —— 原版挑中的那堆被别人认领掉时，从同 def 的别的堆拿。
-            List<Thing> pool = new List<Thing>();
-            HaulSourceContents.CollectDirect(map, pool);
-            Dictionary<ThingDef, List<Thing>> byDef = new Dictionary<ThingDef, List<Thing>>();
-            for (int i = 0; i < pool.Count; i++)
-            {
-                Thing t = pool[i];
-                if (t == null || t.Destroyed || t.def == null || t.stackCount <= 0) continue;
-
-                List<Thing> list;
-                if (!byDef.TryGetValue(t.def, out list))
-                {
-                    list = new List<Thing>();
-                    byDef[t.def] = list;
-                }
-                list.Add(t);
-            }
-            foreach (KeyValuePair<ThingDef, List<Thing>> kv in byDef)
-            {
-                kv.Value.Sort((a, b) => b.stackCount.CompareTo(a.stackCount));
-            }
-
-            // ③ 按量认领 + 跨堆补料。
-            //
-            // B1（审计 2026-10-17，对应第三方补丁 FIX-13）：**原料认领**。
-            //
-            // 不认领的后果（三份独立审计同时命中）：几条线对同一堆料各记一份账，
-            // 谁先做完谁扣料 ⇒ 其余线下一 tick <c>StillValid</c> 数量对不上 ⇒ 整轮作废
-            // ⇒ 并行塌缩成串行（台子越多越明显）。
-            //
-            // 用"认领"而非 ReservationManager：预约要 (thing, pawn)，而代理只有一个共享的
-            // 资质载体 pawn，同一 pawn 再预约同一堆会被原版拒 ⇒ 还是塌缩（详见 CraftIngredientClaims）。
-            //
-            // ★ 2026-10-23（实机 V-B0-5）：认领改成**按量**。原版选料器不区分代理的"两条线"
-            //   （共用假 pawn、不真预约），两条线必然同时挑中同一堆料；以前整堆互斥 ⇒ 第二条线
-            //   永远判「这批材料正被另一条产线占用」。现在只要这堆够分就能并行，
-            //   不够分则从同 def 的其它堆补齐（补不齐才算真缺料）。
+            // ② 直接按量认领 preferred，余量不足时再按 def 查 O(1) CoreInventoryIndex 跨堆补料，
+            //    避免每次开工都全核心拷贝并按全 def 建表排序。
             List<Thing> picked = new List<Thing>(n);
             List<int> nums = new List<int>(n);
             for (int i = 0; i < n; i++)
             {
                 bool blocked;
-                if (!Allocate(owner, defs[i], needs[i], preferred[i], byDef, picked, nums, out blocked))
+                if (!AllocateIndexed(owner, map, defs[i], needs[i], preferred[i], picked, nums, out blocked))
                 {
-                    // 拿不到：把本次已认领的全退掉，等下一轮（原版会给这一堆换成别的堆再试）
                     CraftIngredientClaims.Release(owner);
                     things = new Thing[0];
                     counts = new int[0];
@@ -736,16 +699,11 @@ namespace DigitalStorage.AI
             return things.Length > 0;
         }
 
-        /// <summary>
-        /// 给一项原料（<paramref name="def"/> 共 <paramref name="need"/> 件）在核心里落实实物。
-        /// <b>原版挑中的那堆优先</b>，余量不够就从同 def 的其它堆补（可跨多堆拆分 —— 结算侧
-        /// <c>BillCraftFunnel</c> 按 <c>SplitOff</c> 切料，本来就支持"一堆只拿一部分"）。
-        ///
-        /// <para><paramref name="blocked"/> 为 true 表示失败原因里有"被别人认领"的成分，
-        /// 用来把 <c>DS_BA_Block_Claimed</c> 与 <c>DS_BA_NoCoreMaterial</c> 分开报。</para>
-        /// </summary>
-        private static bool Allocate(CraftLine owner, ThingDef def, int need, Thing preferred,
-            Dictionary<ThingDef, List<Thing>> byDef, List<Thing> picked, List<int> nums, out bool blocked)
+        [ThreadStatic]
+        private static List<Thing> tmpFallbackStacks;
+
+        private static bool AllocateIndexed(CraftLine owner, Map map, ThingDef def, int need, Thing preferred,
+            List<Thing> picked, List<int> nums, out bool blocked)
         {
             blocked = false;
 
@@ -764,27 +722,60 @@ namespace DigitalStorage.AI
             }
             if (need <= 0) return true;
 
-            List<Thing> list;
-            if (def == null || !byDef.TryGetValue(def, out list)) return false;
-
-            for (int i = 0; i < list.Count && need > 0; i++)
+            List<IHaulSource> sources = (map != null && map.haulDestinationManager != null)
+                ? map.haulDestinationManager.AllHaulSourcesListForReading
+                : null;
+            if (def == null || sources == null || sources.Count == 0)
             {
-                Thing t = list[i];
-                if (t == null || t.Destroyed || ReferenceEquals(t, preferred)) continue;
+                if (CraftIngredientClaims.HasOtherOwner(preferred, owner)) blocked = true;
+                return false;
+            }
 
-                int free = CraftIngredientClaims.FreeAmountOf(t);
-                if (free <= 0)
+            if (tmpFallbackStacks == null) tmpFallbackStacks = new List<Thing>(16);
+            tmpFallbackStacks.Clear();
+            try
+            {
+                for (int s = 0; s < sources.Count; s++)
                 {
-                    if (CraftIngredientClaims.ClaimedTotal(t) > 0) blocked = true;
-                    continue;
+                    Building_StorageCore core = sources[s] as Building_StorageCore;
+                    if (core == null || !core.HaulSourceEnabled || !core.Spawned || core.Destroyed) continue;
+                    List<Thing> stacks = CoreInventoryIndex.GetStacksOfDef(core, def);
+                    for (int i = 0; i < stacks.Count; i++)
+                    {
+                        Thing t = stacks[i];
+                        if (t != null && !t.Destroyed && t.stackCount > 0 && !ReferenceEquals(t, preferred) && t.ParentHolder == core)
+                        {
+                            tmpFallbackStacks.Add(t);
+                        }
+                    }
                 }
 
-                int take = (free < need) ? free : need;
-                if (!CraftIngredientClaims.TryClaim(t, owner, take)) continue;   // 账对不上就换下一堆
+                if (tmpFallbackStacks.Count > 1)
+                {
+                    tmpFallbackStacks.Sort(delegate(Thing a, Thing b) { return b.stackCount.CompareTo(a.stackCount); });
+                }
 
-                picked.Add(t);
-                nums.Add(take);
-                need -= take;
+                for (int i = 0; i < tmpFallbackStacks.Count && need > 0; i++)
+                {
+                    Thing t = tmpFallbackStacks[i];
+                    int free = CraftIngredientClaims.FreeAmountOf(t);
+                    if (free <= 0)
+                    {
+                        if (CraftIngredientClaims.ClaimedTotal(t) > 0) blocked = true;
+                        continue;
+                    }
+
+                    int take = (free < need) ? free : need;
+                    if (!CraftIngredientClaims.TryClaim(t, owner, take)) continue;
+
+                    picked.Add(t);
+                    nums.Add(take);
+                    need -= take;
+                }
+            }
+            finally
+            {
+                tmpFallbackStacks.Clear();
             }
 
             if (need > 0 && CraftIngredientClaims.HasOtherOwner(preferred, owner)) blocked = true;

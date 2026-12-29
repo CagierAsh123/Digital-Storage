@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using DigitalStorage.AI;
 using DigitalStorage.Components;
+using DigitalStorage.Core;
 using HarmonyLib;
 using RimWorld;
 using Verse;
@@ -129,6 +130,209 @@ namespace DigitalStorage.HarmonyPatches
                 {
                     __result = c;
                     return;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// BillProbe 专用核心索引快路径：
+    /// 1. 仅从 CoreInventoryIndex 提取匹配 ThingDef 的堆叠，避免每单拷贝全核心数千堆叠；
+    /// 2. 核心缺料时直接返回 false，跳过原版 99,999 区域全图 BFS（代理只允许消耗核心内物资），
+    ///    彻底消除缺料时的 20-45ms 周期性主线程卡顿。
+    /// </summary>
+    [HarmonyPatch(typeof(WorkGiver_DoBill), "TryFindBestBillIngredients")]
+    internal static class Patch_WorkGiver_DoBill_TryFindBestBillIngredients_BillProbeFast
+    {
+        private delegate IntVec3 GetRootCellDelegate(Thing billGiver, Pawn forPawn);
+        private delegate bool TryFindInSetDelegate(List<Thing> availableThings, Bill bill, List<ThingCount> chosen, IntVec3 rootCell, bool alreadySorted, List<IngredientCount> missingIngredients);
+
+        private static readonly MethodInfo M_GetRootCell = AccessTools.Method(typeof(WorkGiver_DoBill), "GetBillGiverRootCell", new Type[] { typeof(Thing), typeof(Pawn) });
+        private static readonly MethodInfo M_TryFindInSet = AccessTools.Method(typeof(WorkGiver_DoBill), "TryFindBestBillIngredientsInSet",
+            new Type[] { typeof(List<Thing>), typeof(Bill), typeof(List<ThingCount>), typeof(IntVec3), typeof(bool), typeof(List<IngredientCount>) });
+
+        private static readonly GetRootCellDelegate D_GetRootCell =
+            (M_GetRootCell != null) ? (GetRootCellDelegate)Delegate.CreateDelegate(typeof(GetRootCellDelegate), M_GetRootCell) : null;
+        private static readonly TryFindInSetDelegate D_TryFindInSet =
+            (M_TryFindInSet != null) ? (TryFindInSetDelegate)Delegate.CreateDelegate(typeof(TryFindInSetDelegate), M_TryFindInSet) : null;
+
+        [ThreadStatic]
+        private static List<Thing> tmpCandidates;
+        [ThreadStatic]
+        private static HashSet<ThingDef> tmpSeenDefs;
+
+        private static bool Prefix(Bill bill, Pawn pawn, Thing billGiver, List<ThingCount> chosen, List<IngredientCount> missingIngredients, ref bool __result)
+        {
+            if (!BillProbe.InBillProbe || D_GetRootCell == null || D_TryFindInSet == null)
+            {
+                return true;
+            }
+            if (bill == null || bill.recipe == null || pawn == null || pawn.Map == null || billGiver == null || chosen == null)
+            {
+                return true;
+            }
+
+            chosen.Clear();
+            List<IngredientCount> ingredients = bill.recipe.ingredients;
+            if (ingredients == null || ingredients.Count == 0)
+            {
+                __result = true;
+                return false;
+            }
+
+            Map map = pawn.Map;
+            IntVec3 rootCell = D_GetRootCell(billGiver, pawn);
+            if (!rootCell.InBounds(map) || rootCell.GetRegion(map) == null)
+            {
+                __result = false;
+                return false;
+            }
+
+            List<IHaulSource> sources = (map.haulDestinationManager != null) ? map.haulDestinationManager.AllHaulSourcesListForReading : null;
+            if (sources == null || sources.Count == 0)
+            {
+                __result = false;
+                return false;
+            }
+
+            bool allFixed = true;
+            for (int i = 0; i < ingredients.Count; i++)
+            {
+                IngredientCount ing = ingredients[i];
+                if (ing == null || !ing.IsFixedIngredient || ing.FixedIngredient == null)
+                {
+                    allFixed = false;
+                    break;
+                }
+            }
+
+            if (tmpCandidates == null) tmpCandidates = new List<Thing>(64);
+            tmpCandidates.Clear();
+            if (tmpSeenDefs == null) tmpSeenDefs = new HashSet<ThingDef>();
+            tmpSeenDefs.Clear();
+
+            float searchRadius = bill.ingredientSearchRadius;
+            bool checkRadius = Math.Abs(999f - searchRadius) >= 1f;
+            IntVec3 giverPos = billGiver.Position;
+
+            try
+            {
+                for (int s = 0; s < sources.Count; s++)
+                {
+                    Building_StorageCore core = sources[s] as Building_StorageCore;
+                    if (core == null || !core.HaulSourceEnabled || !core.Spawned || core.Destroyed)
+                    {
+                        continue;
+                    }
+                    if (checkRadius && !core.Position.InHorDistOf(giverPos, searchRadius))
+                    {
+                        continue;
+                    }
+                    if (core.IsForbidden(pawn))
+                    {
+                        continue;
+                    }
+
+                    Dictionary<ThingDef, List<Thing>> byDef = CoreInventoryIndex.GetByDefMap(core);
+                    if (byDef == null || byDef.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    if (allFixed)
+                    {
+                        tmpSeenDefs.Clear();
+                        for (int i = 0; i < ingredients.Count; i++)
+                        {
+                            ThingDef fixedDef = ingredients[i].FixedIngredient;
+                            if (fixedDef == null || !tmpSeenDefs.Add(fixedDef))
+                            {
+                                continue;
+                            }
+                            List<Thing> stacks;
+                            if (byDef.TryGetValue(fixedDef, out stacks))
+                            {
+                                AppendUsableStacks(stacks, core, bill, ingredients, pawn, tmpCandidates);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        foreach (KeyValuePair<ThingDef, List<Thing>> kv in byDef)
+                        {
+                            ThingDef def = kv.Key;
+                            if (def == null || !DefAllowedForBill(def, bill, ingredients))
+                            {
+                                continue;
+                            }
+                            AppendUsableStacks(kv.Value, core, bill, ingredients, pawn, tmpCandidates);
+                        }
+                    }
+                }
+
+                if (tmpCandidates.Count == 0)
+                {
+                    __result = false;
+                    return false;
+                }
+
+                __result = D_TryFindInSet(tmpCandidates, bill, chosen, rootCell, billGiver is Pawn, missingIngredients);
+                return false;
+            }
+            finally
+            {
+                tmpCandidates.Clear();
+                tmpSeenDefs.Clear();
+            }
+        }
+
+        private static bool DefAllowedForBill(ThingDef def, Bill bill, List<IngredientCount> ingredients)
+        {
+            if (!bill.IsFixedOrAllowedIngredient(def))
+            {
+                return false;
+            }
+            for (int i = 0; i < ingredients.Count; i++)
+            {
+                IngredientCount ing = ingredients[i];
+                if (ing != null && ing.filter != null && ing.filter.Allows(def))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void AppendUsableStacks(List<Thing> stacks, Building_StorageCore core, Bill bill, List<IngredientCount> ingredients, Pawn pawn, List<Thing> dest)
+        {
+            if (stacks == null)
+            {
+                return;
+            }
+            for (int i = 0; i < stacks.Count; i++)
+            {
+                Thing t = stacks[i];
+                if (t == null || t.Destroyed || t.stackCount <= 0 || t.ParentHolder != core)
+                {
+                    continue;
+                }
+                if (t.IsForbidden(pawn) || !bill.IsFixedOrAllowedIngredient(t))
+                {
+                    continue;
+                }
+                bool matched = false;
+                for (int k = 0; k < ingredients.Count; k++)
+                {
+                    IngredientCount ing = ingredients[k];
+                    if (ing != null && ing.filter != null && ing.filter.Allows(t))
+                    {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched)
+                {
+                    dest.Add(t);
                 }
             }
         }
