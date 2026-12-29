@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using DigitalStorage.AI;
 using DigitalStorage.Effects;
 using HarmonyLib;
@@ -93,44 +94,29 @@ namespace DigitalStorage.Components
 
         private readonly Dictionary<WorkGiver, int> candidateSerial = new Dictionary<WorkGiver, int>();
 
-        /// <summary>
-        /// <b>格子型候选缓存</b>（播种 / 自动收割那类 scanCells 型 giver）。
-        ///
-        /// <para>⚠️ 物化时必须**一次性把格子全取出来**，不能边枚举边问原版：原版
-        /// <c>WorkGiver_Grower</c> 靠"枚举时顺手写 <c>wantedPlantDef</c> 静态字段"给
-        /// <c>JobOnCell</c> 传值，而取活发生在枚举之后 ⇒ 只能由我们自己把它清成 null
-        /// 让原版按格子重算（见 <c>DigitalPlantWork.ResetWantedPlantDef</c>）。</para>
-        ///
-        /// <para>⚠️ <b>缓存跨扫描存活</b>（<see cref="CellCacheRefreshTicks"/>），不像 Thing 候选集
-        /// 那样一次扫描就失效：格子的枚举贵在<b>每个 settable 一次 <c>pawn.CanReach</c></b>
-        /// （<c>WorkGiver_Grower.PotentialWorkCellsGlobal</c>），而代理建筑**从不移动**、
-        /// 种植区也不会每 15 tick 变一次。原版殖民者是一次找活枚举一次（还会在拿到活的瞬间
-        /// 早退），我们要按 AddsPerScan 反复取用 ⇒ 不缓存就是每秒几十次全图寻路。
-        /// 代价：新建的种植区最多 <see cref="CellCacheRefreshTicks"/> tick（4 秒）后才被发现，
-        /// 而那些已失效的格子由 <c>MakeCellTask</c>/<c>StillValid</c> 廉价跳过。</para>
-        /// </summary>
-        private readonly Dictionary<WorkGiver, List<IntVec3>> cellCache =
-            new Dictionary<WorkGiver, List<IntVec3>>();
-
-        private readonly Dictionary<WorkGiver, int> cellCacheTick = new Dictionary<WorkGiver, int>();
-
-        private const int CellCacheRefreshTicks = 240;
-
-        /// <summary>
-        /// 一个格子型 giver 一次扫描最多物化几格。
-        ///
-        /// <para>防"一个 200×200 的种植区把一次扫描吃光"：格子型候选集的枚举本身
-        /// （<c>PotentialWorkCellsGlobal</c>）是**没有上限**的，而我们要把它拷进 List。
-        /// 4000 格 ≈ 一次 32KB 的拷贝，与挖掘的 <see cref="MaxIterate"/> 同量级。
-        /// 超出的尾部这一趟看不到，但下一趟从头上再走时，已认领的格子会被廉价跳过。</para>
-        /// </summary>
-        private const int MaxCellCandidates = 4000;
+        private const int CellCacheRefreshTicks = 120;
+        private const int MaxCellCandidates = 16000;
 
         /// <summary>一次扫描最多新增几件活（实测不卡，给大一点让并行舰队快速填满）。</summary>
         private const int AddsPerScan = 60;
 
         /// <summary>没填满时用更短的扫描间隔，避免"并行数爬升很慢"。</summary>
         private const int FillScanIntervalTicks = 15;
+
+        // 公平轮转 + O(N) 扫描游标 + 空 giver 指数退避状态
+        private int workTypeCursor;
+        private int lastSchedulerSerial = int.MinValue;
+        private int seenWakeGen = -1;
+        private readonly Dictionary<WorkTypeDef, int> giverCursors = new Dictionary<WorkTypeDef, int>();
+        private readonly Dictionary<WorkGiver, int> thingCursors = new Dictionary<WorkGiver, int>();
+        private readonly Dictionary<WorkGiver, int> cellCursors = new Dictionary<WorkGiver, int>();
+        private readonly Dictionary<WorkGiver, int> backoffTicks = new Dictionary<WorkGiver, int>();
+        private readonly Dictionary<WorkGiver, int> nextEligibleTick = new Dictionary<WorkGiver, int>();
+        private readonly HashSet<WorkGiver> hitInSerial = new HashSet<WorkGiver>();
+
+        // P1-#7: 缓存 CompPowerTrader，避免每 tick 遍历 parent.AllComps
+        private bool powerCompResolved;
+        private CompPowerTrader cachedPowerComp;
 
         public CompProperties_DigitalWorker Props
         {
@@ -163,8 +149,12 @@ namespace DigitalStorage.Components
         {
             get
             {
-                CompPowerTrader p = parent.GetComp<CompPowerTrader>();
-                return p == null || p.PowerOn;
+                if (!powerCompResolved)
+                {
+                    cachedPowerComp = parent != null ? parent.GetComp<CompPowerTrader>() : null;
+                    powerCompResolved = true;
+                }
+                return cachedPowerComp == null || cachedPowerComp.PowerOn;
             }
         }
 
@@ -314,22 +304,87 @@ namespace DigitalStorage.Components
             }
         }
 
-        /// <summary>再找一件活（受"每类并行配额"限制）。找到并认领返回 true。</summary>
+        private void EnsureSerialAndWake(Map map)
+        {
+            int mapGen = DigitalWorkerScheduler.GetWakeGen(map);
+            if (seenWakeGen != mapGen)
+            {
+                seenWakeGen = mapGen;
+                backoffTicks.Clear();
+                nextEligibleTick.Clear();
+            }
+            if (lastSchedulerSerial != scanSerial)
+            {
+                lastSchedulerSerial = scanSerial;
+                thingCursors.Clear();
+                cellCursors.Clear();
+                hitInSerial.Clear();
+            }
+        }
+
+        private bool IsInBackoff(WorkGiver giver, int now)
+        {
+            int next;
+            return nextEligibleTick.TryGetValue(giver, out next) && now < next;
+        }
+
+        private void OnGiverHit(WorkGiver giver)
+        {
+            hitInSerial.Add(giver);
+            backoffTicks.Remove(giver);
+            nextEligibleTick.Remove(giver);
+        }
+
+        private void OnGiverExhausted(WorkGiver giver, int now)
+        {
+            // 仅当本轮 scanSerial 颗粒度下该 giver 一件活都没找到时才退避
+            if (hitInSerial.Contains(giver)) return;
+            int prev;
+            backoffTicks.TryGetValue(giver, out prev);
+            int nextBackoff = prev <= 0 ? 30 : Math.Min(240, prev * 2);
+            backoffTicks[giver] = nextBackoff;
+            nextEligibleTick[giver] = now + nextBackoff;
+        }
+
+        private void ResetSchedulerState()
+        {
+            lastSchedulerSerial = int.MinValue;
+            seenWakeGen = -1;
+            giverCursors.Clear();
+            thingCursors.Clear();
+            cellCursors.Clear();
+            backoffTicks.Clear();
+            nextEligibleTick.Clear();
+            hitInSerial.Clear();
+            candidateCache.Clear();
+            candidateSerial.Clear();
+        }
+
+        /// <summary>再找一件活（受"每类并行配额"限制，按 EffectiveWorkTypes 公平轮转）。找到并认领返回 true。</summary>
         private bool TryAddOneWork(Map map, Pawn w)
         {
             List<WorkTypeDef> types = EffectiveWorkTypes;
-            if (types == null) return false;
+            if (types == null || types.Count == 0) return false;
 
             if (Props.maxParallelTotal > 0 && works.Count >= Props.maxParallelTotal) return false;
 
             int cap = Math.Max(1, Props.maxParallelPerWorkType);
-            for (int i = 0; i < types.Count; i++)
+            EnsureSerialAndWake(map);
+
+            int count = types.Count;
+            int start = ((workTypeCursor % count) + count) % count;
+            for (int offset = 0; offset < count; offset++)
             {
-                WorkTypeDef wt = types[i];
+                int idx = (start + offset) % count;
+                WorkTypeDef wt = types[idx];
                 if (wt == null) continue;
                 if (scanBudget <= 0) return false;          // 枚举额度用完 ⇒ 本次扫描到此为止
                 if (CountWorksOf(wt) >= cap) continue;
-                if (TryScanWorkType(map, w, wt)) return true;
+                if (TryScanWorkType(map, w, wt))
+                {
+                    workTypeCursor = (idx + 1) % count;
+                    return true;
+                }
             }
             return false;
         }
@@ -366,11 +421,12 @@ namespace DigitalStorage.Components
             }
         }
 
-        /// <summary>总并行上限（含 maxParallelTotal 与"每类配额 × 类别数"取小）。</summary>
+        /// <summary>总并行上限（按 EffectiveWorkTypes 计算，含 maxParallelTotal 与"每类配额 × 类别数"取小）。</summary>
         private int TotalParallelCap()
         {
-            List<WorkTypeDef> types = Props.workTypes;
-            int cap = Math.Max(1, Props.maxParallelPerWorkType) * (types != null && types.Count > 0 ? types.Count : 1);
+            List<WorkTypeDef> types = EffectiveWorkTypes;
+            int wtCount = (types == null || types.Count <= 0) ? 1 : types.Count;
+            int cap = Math.Max(1, Props.maxParallelPerWorkType) * wtCount;
             if (Props.maxParallelTotal > 0 && Props.maxParallelTotal < cap) cap = Props.maxParallelTotal;
             return cap;
         }
@@ -378,14 +434,27 @@ namespace DigitalStorage.Components
         private bool TryScanWorkType(Map map, Pawn w, WorkTypeDef workType)
         {
             // ⚠️ 一个工作类型可能有**多个**有适配器的 WorkGiver（Construction = 建造 + 拆除 + 维修…），
-            // 必须全试 —— 早先只取第一个，表现就是"建造代理永远不拆建筑"。
+            // 按游标公平轮转并跳过处于退避期的空 giver。
             List<WorkGiver> givers = DigitalTaskRegistry.FindGivers(workType);
-            if (givers == null) return false;
+            if (givers == null || givers.Count == 0) return false;
 
-            for (int g = 0; g < givers.Count; g++)
+            int now = Find.TickManager.TicksGame;
+            int start;
+            giverCursors.TryGetValue(workType, out start);
+            int count = givers.Count;
+            start = ((start % count) + count) % count;
+
+            for (int offset = 0; offset < count; offset++)
             {
                 if (scanBudget <= 0) return false;          // 枚举额度用完 ⇒ 换下一个工作类型也没意义
-                if (TryScanGiver(map, w, workType, givers[g])) return true;
+                int idx = (start + offset) % count;
+                WorkGiver giver = givers[idx];
+                if (giver == null || IsInBackoff(giver, now)) continue;
+                if (TryScanGiver(map, w, workType, giver))
+                {
+                    giverCursors[workType] = (idx + 1) % count;
+                    return true;
+                }
             }
             return false;
         }
@@ -400,25 +469,32 @@ namespace DigitalStorage.Components
 
             if (!DigitalTaskRegistry.PawnCanUse(giver, w, adapter)) return false;
 
-            // scanCells 型 giver（播种/自动收割）：候选是格子，闸门在 JobOnCell/HasJobOnCell 里
+            // scanCells 型 giver（播种/自动收割/地板/屋顶/涂装地板）：候选是格子，闸门在 JobOnCell/HasJobOnCell 里
             if (adapter.CellBased) return TryScanGiverCells(map, w, workType, scanner, adapter);
 
+            EnsureSerialAndWake(map);
+            int now = Find.TickManager.TicksGame;
+
             List<Thing> set = GetCandidates(map, w, scanner, adapter);
-            if (set == null || set.Count == 0) return false;
-
-            int seen = 0;
-            foreach (Thing t in set)
+            if (set == null || set.Count == 0)
             {
-                if (--scanBudget < 0) break;      // 本次扫描的枚举额度（跨 add / 跨 giver）
-                if (++seen > MaxIterate) break;
-                if (t == null || t.Destroyed || !t.Spawned) continue;
+                OnGiverExhausted(giver, now);
+                return false;
+            }
 
-                // 不抢别人（含原版殖民者）已认领的目标；
-                // ⚠️ 也必须跳过**本建筑自己**已认领的 —— 否则同一次扫描会把同一个目标
-                // 反复认领成多件活（并行 200 时 = 200 件活全砸在同一块矿上，
-                // 表现成"只有一个目标"，而且瞬间挖穿）
-                if (t.IsForbidden(w)) continue;
+            int startIdx;
+            thingCursors.TryGetValue(giver, out startIdx);
+            int seen = 0;
+            int i = startIdx;
+            for (; i < set.Count; i++)
+            {
+                if (--scanBudget < 0 || ++seen > MaxIterate) break;
+                Thing t = set[i];
+                if (t == null || t.Destroyed || !t.Spawned || t.IsForbidden(w)) continue;
+
+                // 不抢别的代理或玩家殖民者已认领/预约的目标
                 if (DigitalWorkerClaims.OwnerOf(map, t) != null) continue;
+                if (DigitalWorkerClaims.IsReservedByPlayerColonist(map, t)) continue;
                 if (!adapter.CanTarget(w, t)) continue;
 
                 if (adapter.TrustWorkGiver)
@@ -439,37 +515,72 @@ namespace DigitalStorage.Components
                 }
 
                 DigitalTask candidate = adapter.MakeTask(t, this);
+                if (candidate == null) continue;
                 candidate.workType = workType;
                 if (!candidate.StillValid(w, map)) continue;
 
                 candidate.Claim(map, this);
                 works.Add(new ActiveWork { task = candidate, map = map });
+                thingCursors[giver] = i + 1;
+                OnGiverHit(giver);
                 return true;
+            }
+
+            thingCursors[giver] = i;
+            if (i >= set.Count)
+            {
+                OnGiverExhausted(giver, now);
             }
             return false;
         }
 
         /// <summary>
         /// <b>格子型找活</b>（原版 scanCells 型 <c>WorkGiver</c>）。
-        ///
-        /// <para>与 Thing 那条路的差别只有三处：候选是格子、取活由适配器问原版
-        /// （<c>JobOnCell</c>/<c>HasJobOnCell</c>）、认领走 <c>DigitalTask.Claim</c>
-        /// —— 播种的苗此刻还不存在，只能占格子（否则两个代理会把苗种进同一格）。</para>
+        /// 维护单轮扫描内的 O(N) 游标、零分配植物快速剪枝、让位殖民者预约以及空 giver 退避。
         /// </summary>
         private bool TryScanGiverCells(Map map, Pawn w, WorkTypeDef workType, WorkGiver_Scanner scanner, DigitalTaskAdapter adapter)
         {
-            List<IntVec3> cells = GetCandidateCells(map, w, scanner, adapter);
-            if (cells == null || cells.Count == 0) return false;
+            EnsureSerialAndWake(map);
+            int now = Find.TickManager.TicksGame;
 
-            int seen = 0;
-            for (int i = 0; i < cells.Count; i++)
+            List<IntVec3> cells = GetCandidateCells(map, w, scanner, adapter);
+            if (cells == null || cells.Count == 0)
             {
-                if (--scanBudget < 0) break;      // 本次扫描的总枚举额度
-                if (++seen > MaxIterate) break;
+                OnGiverExhausted(scanner, now);
+                return false;
+            }
+
+            int startIdx;
+            cellCursors.TryGetValue(scanner, out startIdx);
+            int seen = 0;
+            int i = startIdx;
+
+            bool isHarvest = adapter is DigitalTaskAdapter_GrowerHarvest;
+            bool isSow = adapter is DigitalTaskAdapter_GrowerSow;
+
+            for (; i < cells.Count; i++)
+            {
+                if (--scanBudget < 0 || ++seen > MaxIterate) break;
 
                 IntVec3 c = cells[i];
                 if (!c.IsValid || !c.InBounds(map)) continue;
                 if (DigitalWorkerClaims.CellOwnerOf(map, c) != null) continue;
+
+                // P0-#2: O(1) 零分配植物快筛，跳过明显无需调用 WorkGiver_Grower 的格子
+                if (isHarvest)
+                {
+                    Plant plant = c.GetPlant(map);
+                    if (plant == null || plant.Destroyed || !plant.HarvestableNow) continue;
+                }
+                else if (isSow)
+                {
+                    ThingDef wanted = WorkGiver_Grower.CalculateWantedPlantDef(c, map);
+                    if (wanted == null) continue;
+                    Plant existing = c.GetPlant(map);
+                    if (existing != null && !existing.Destroyed && existing.def == wanted && !existing.Blighted) continue;
+                }
+
+                if (DigitalWorkerClaims.IsReservedByPlayerColonist(map, c)) continue;
 
                 DigitalTask candidate = adapter.MakeCellTask(c, map, w, scanner, this);
                 if (candidate == null) continue;
@@ -478,44 +589,59 @@ namespace DigitalStorage.Components
 
                 candidate.Claim(map, this);
                 works.Add(new ActiveWork { task = candidate, map = map });
+                cellCursors[scanner] = i + 1;
+                OnGiverHit(scanner);
                 return true;
+            }
+
+            cellCursors[scanner] = i;
+            if (i >= cells.Count)
+            {
+                OnGiverExhausted(scanner, now);
             }
             return false;
         }
 
-        /// <summary>格子型候选集（跨扫描缓存，见 <see cref="cellCache"/> 的说明）。</summary>
+        private static readonly List<IntVec3> EmptyCellList = new List<IntVec3>(0);
+
+        /// <summary>格子型候选集（同图多代理共享缓存 + 事件唤醒即时刷新）。</summary>
         private List<IntVec3> GetCandidateCells(Map map, Pawn w, WorkGiver_Scanner scanner, DigitalTaskAdapter adapter)
         {
-            List<IntVec3> list;
-            if (!cellCache.TryGetValue(scanner, out list))
+            MapWorkerWakeState mapState = DigitalWorkerScheduler.MapStateFor(map);
+            if (mapState == null) return EmptyCellList;
+
+            SharedCellCacheEntry entry;
+            if (!mapState.SharedCellCaches.TryGetValue(scanner, out entry))
             {
-                list = new List<IntVec3>();
-                cellCache[scanner] = list;
-                cellCacheTick[scanner] = -1;
+                entry = new SharedCellCacheEntry();
+                mapState.SharedCellCaches[scanner] = entry;
             }
 
             int now = Find.TickManager.TicksGame;
-            int last;
-            if (cellCacheTick.TryGetValue(scanner, out last) && last >= 0 && now - last < CellCacheRefreshTicks)
+            bool isGrower = adapter is DigitalTaskAdapter_GrowerSow || adapter is DigitalTaskAdapter_GrowerHarvest;
+            if (entry.LastTick >= 0
+                && now - entry.LastTick < CellCacheRefreshTicks
+                && (isGrower || entry.SeenWakeGen == mapState.GlobalWakeGen))
             {
-                return list;
+                return entry.Cells;
             }
 
-            list.Clear();
+            entry.Cells.Clear();
             long t0 = Performance.DevDrawProfiler.Stamp();
             IEnumerable<IntVec3> set = adapter.CandidateCells(map, w, scanner);
             if (set != null)
             {
                 foreach (IntVec3 c in set)
                 {
-                    if (list.Count >= MaxCellCandidates) break;
-                    list.Add(c);
+                    if (entry.Cells.Count >= MaxCellCandidates) break;
+                    entry.Cells.Add(c);
                 }
             }
             Performance.DevDrawProfiler.Mark("ScanSet", t0);
             Performance.DevDrawProfiler.Bump("物化格", 1);
-            cellCacheTick[scanner] = now;
-            return list;
+            entry.LastTick = now;
+            entry.SeenWakeGen = mapState.GlobalWakeGen;
+            return entry.Cells;
         }
 
         /// <summary>
@@ -571,10 +697,7 @@ namespace DigitalStorage.Components
         {
             base.PostDeSpawn(map, mode);
             ReleaseAll();
-            // 格子候选缓存带 4 秒 TTL（见 cellCache），而"被搬走/换图"正好是它唯一会失效的场合
-            // （建筑换了图，缓存的还是旧图的格子）⇒ 这里顺手清掉
-            cellCache.Clear();
-            cellCacheTick.Clear();
+            ResetSchedulerState();
         }
 
         public override void PostExposeData()
@@ -952,6 +1075,70 @@ namespace DigitalStorage.Components
             {
                 for (int i = 0; i < empty.Count; i++) table.Remove(empty[i]);
             }
+        }
+
+        public static void ClearAll()
+        {
+            claims.Clear();
+            cellClaims.Clear();
+        }
+
+        public static bool IsReservedByPlayerColonist(Map map, LocalTargetInfo target)
+        {
+            if (map == null || map.reservationManager == null || !target.IsValid)
+            {
+                return false;
+            }
+            return map.reservationManager.IsReservedByAnyoneOf(target, Faction.OfPlayer);
+        }
+    }
+
+    internal sealed class MapWorkerWakeState
+    {
+        public int GlobalWakeGen;
+        public readonly Dictionary<WorkGiver, SharedCellCacheEntry> SharedCellCaches =
+            new Dictionary<WorkGiver, SharedCellCacheEntry>();
+    }
+
+    internal sealed class SharedCellCacheEntry
+    {
+        public readonly List<IntVec3> Cells = new List<IntVec3>();
+        public int LastTick = -1;
+        public int SeenWakeGen = -1;
+    }
+
+    /// <summary>
+    /// 地图级事件唤醒版本号与同图共享格子候选缓存。
+    /// 由原版事件钩子（标记、蓝图、框架、污物、屋顶区域、建筑受损/故障）递增版本号以立即解除退避并刷新格子缓存。
+    /// </summary>
+    internal static class DigitalWorkerScheduler
+    {
+        private static ConditionalWeakTable<Map, MapWorkerWakeState> mapStates =
+            new ConditionalWeakTable<Map, MapWorkerWakeState>();
+
+        public static MapWorkerWakeState MapStateFor(Map map)
+        {
+            return map != null ? mapStates.GetOrCreateValue(map) : null;
+        }
+
+        public static int GetWakeGen(Map map)
+        {
+            MapWorkerWakeState st;
+            return map != null && mapStates.TryGetValue(map, out st) ? st.GlobalWakeGen : 0;
+        }
+
+        public static void WakeMap(Map map)
+        {
+            MapWorkerWakeState st;
+            if (map != null && mapStates.TryGetValue(map, out st))
+            {
+                st.GlobalWakeGen++;
+            }
+        }
+
+        public static void ClearAll()
+        {
+            mapStates = new ConditionalWeakTable<Map, MapWorkerWakeState>();
         }
     }
 }
