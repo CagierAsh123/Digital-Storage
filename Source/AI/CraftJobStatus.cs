@@ -297,7 +297,7 @@ namespace DigitalStorage.AI
                 (step.recipe != null) ? step.recipe.LabelCap.ToString() : "?").ToString();
             if (CompBillAutomation.StepSatisfied(plan)) return "DS_JOB_St_Done".Translate().ToString();
 
-            if (plan.lines != null)
+            if (plan.lines != null && plan.lines.Count > 0)
             {
                 for (int i = 0; i < plan.lines.Count; i++)
                 {
@@ -306,10 +306,14 @@ namespace DigitalStorage.AI
                     if (line.HasWork) return "DS_JOB_St_Crafting".Translate().ToString();
                     if (!line.BlockKey.NullOrEmpty()) return line.BlockKey.Translate().ToString();
                 }
+                return "DS_CA_Waiting".Translate().ToString();
             }
-            return (plan.lines != null && plan.lines.Count > 0)
-                ? "DS_CA_Waiting".Translate().ToString()
-                : "DS_JOB_St_Queue".Translate().ToString();
+            if (!((plan.mode == CraftPlan.ModeTarget && !plan.wantsWork) || plan.Done))
+            {
+                string blockKey = CraftPVScheduler.GetBlockKey(plan);
+                if (!string.IsNullOrEmpty(blockKey)) return blockKey.Translate().ToString();
+            }
+            return "DS_JOB_St_Queue".Translate().ToString();
         }
 
         /// <summary>进度（0..1）与角标。次数模式看"已做/总量"，其余看"核心里有/目标"。</summary>

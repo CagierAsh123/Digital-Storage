@@ -101,7 +101,7 @@ namespace DigitalStorage.Components
 
             MoteMaker.ThrowText(comp.parent.DrawPos, map, "DS 代理诊断 → 日志");
 
-            int radius = comp.EffectiveScanRadius;
+            int radius = comp.ScanRadius;
             SB.Length = 0;
             SB.AppendLine("=== [DS 制作] " + comp.parent.LabelCap + "  def=" + comp.parent.def.defName + " ===");
             SB.AppendLine("  设置：扫描半径=" + radius + " 格（" + (radius * 2 + 1) + "×" + (radius * 2 + 1)
@@ -243,7 +243,7 @@ namespace DigitalStorage.Components
                 CompBillAutomation comp = tmpProxies[i];
                 if (comp == null || comp.parent == null) continue;
 
-                int radius = comp.EffectiveScanRadius;
+                int radius = comp.ScanRadius;
                 CellRect rect = CellRect.CenteredOn(comp.parent.PositionHeld, radius);
                 bool inRange = CompBillAutomation.InScanRange(bench, rect);
                 int dist = (int)bench.PositionHeld.DistanceTo(comp.parent.PositionHeld);
@@ -265,7 +265,7 @@ namespace DigitalStorage.Components
         /// <summary>代理自己的范围里"漏掉了哪些台子"——反向看：地图上所有 DoBill 台子与范围的距离。</summary>
         private static void AppendProxyLineage(Map map, CompBillAutomation comp)
         {
-            int radius = comp.EffectiveScanRadius;
+            int radius = comp.ScanRadius;
             CellRect rect = CellRect.CenteredOn(comp.parent.PositionHeld, radius);
             List<Thing> all = map.listerThings.ThingsInGroup(ThingRequestGroup.PotentialBillGiver);
             int total = 0;

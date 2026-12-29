@@ -65,7 +65,7 @@ namespace DigitalStorage.AI
         /// <c>MakeRecipeProducts</c> 只看 <c>recipeDef.products</c>，不关心 UFT，所以跳过第一段是安全的）。
         /// </para>
         /// </summary>
-        private static bool IsAutomationCandidate(RecipeDef r)
+        internal static bool IsAutomationCandidate(RecipeDef r)
         {
             if (r == null) return false;
             // ⚠️ 这里**故意不再**挡 r.UsesUnfinishedThing（旧版是 `if (r.UsesUnfinishedThing) return false;`）。

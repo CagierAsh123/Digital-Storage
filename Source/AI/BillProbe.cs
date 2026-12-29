@@ -24,6 +24,70 @@ namespace DigitalStorage.AI
     /// </summary>
     internal static class BillProbe
     {
+        [ThreadStatic]
+        internal static bool InBillProbe;
+
+        [ThreadStatic]
+        internal static CraftPlan CurrentPlan;
+
+        internal static void SyncBillFilterAndStyle(CraftPlan plan, Bill_Production bill)
+        {
+            if (plan == null || bill == null)
+            {
+                return;
+            }
+
+            RecipeDef recipe = plan.recipe;
+            ThingDef allowedStuff = plan.allowedStuff;
+            ThingStyleDef styleDef = plan.styleDef;
+
+            bill.style = styleDef;
+            bill.globalStyle = styleDef == null;
+
+            if (recipe == null || bill.ingredientFilter == null)
+            {
+                return;
+            }
+
+            if (recipe.defaultIngredientFilter != null)
+            {
+                bill.ingredientFilter.CopyAllowancesFrom(recipe.defaultIngredientFilter);
+            }
+
+            if (allowedStuff == null)
+            {
+                return;
+            }
+
+            // Only restrict the non-fixed ingredient slot(s) that accept allowedStuff,
+            // leaving any other non-fixed ingredient slots intact.
+            bool matchedAnySlot = false;
+            if (recipe.ingredients != null)
+            {
+                for (int i = 0; i < recipe.ingredients.Count; i++)
+                {
+                    IngredientCount ing = recipe.ingredients[i];
+                    if (ing == null || ing.IsFixedIngredient || ing.filter == null || !ing.filter.Allows(allowedStuff))
+                    {
+                        continue;
+                    }
+                    matchedAnySlot = true;
+                    foreach (ThingDef candidate in ing.filter.AllowedThingDefs)
+                    {
+                        if (candidate != null && candidate != allowedStuff)
+                        {
+                            bill.ingredientFilter.SetAllow(candidate, false);
+                        }
+                    }
+                }
+            }
+
+            if (matchedAnySlot)
+            {
+                bill.ingredientFilter.SetAllow(allowedStuff, true);
+            }
+        }
+
         /// <summary>取活失败（站位/资质/条件不满足）后的重试间隔。</summary>
         internal const int RetryTicks = 30;
 
@@ -115,12 +179,39 @@ namespace DigitalStorage.AI
         private static bool AnyGiverClaimsBench(List<WorkGiverDef> defs, ThingDef benchDef)
         {
             if (defs == null || benchDef == null) return false;
+            bool claimed = false;
             for (int i = 0; i < defs.Count; i++)
             {
                 WorkGiverDef d = defs[i];
-                if (d != null && d.fixedBillGiverDefs != null && d.fixedBillGiverDefs.Contains(benchDef)) return true;
+                if (d != null && d.fixedBillGiverDefs != null && d.fixedBillGiverDefs.Contains(benchDef))
+                {
+                    claimed = true;
+                    break;
+                }
             }
-            return false;
+            if (!claimed) return false;
+
+            if (InBillProbe && DigitalStorage.Settings.DigitalStorageSettings.craftAnyBench && CurrentPlan != null)
+            {
+                RecipeDef recipe = CurrentPlan.recipe;
+                WorkTypeDef reqWorkType = (recipe != null) ? recipe.requiredGiverWorkType : null;
+                if (reqWorkType != null)
+                {
+                    // If an omni/multi-worktype bench is claimed by a WorkGiver of a DIFFERENT workType,
+                    // relaxing the whitelist allows the matching workType's DoBill giver to run this recipe.
+                    for (int i = 0; i < defs.Count; i++)
+                    {
+                        WorkGiverDef wg = defs[i];
+                        if (wg != null && wg.workType == reqWorkType && wg.fixedBillGiverDefs != null && wg.fixedBillGiverDefs.Contains(benchDef))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -141,6 +232,25 @@ namespace DigitalStorage.AI
         }
 
         private static bool TryAcquireInternal(CompBillAutomation comp, CraftPlan plan, CraftLine line, Map map, Pawn w, int now)
+        {
+            InBillProbe = true;
+            CurrentPlan = plan;
+            try
+            {
+                if (plan != null && line != null)
+                {
+                    SyncBillFilterAndStyle(plan, line.Bill);
+                }
+                return TryAcquireCore(comp, plan, line, map, w, now);
+            }
+            finally
+            {
+                InBillProbe = false;
+                CurrentPlan = null;
+            }
+        }
+
+        private static bool TryAcquireCore(CompBillAutomation comp, CraftPlan plan, CraftLine line, Map map, Pawn w, int now)
         {
             line.ClearWork();
             line.BlockKey = "DS_BA_NoBill";
@@ -285,7 +395,7 @@ namespace DigitalStorage.AI
                 {
                     line.BaseRate = ComputeBaseRate(plan.recipe, bench, w);
                     line.AllowedStuff = plan.allowedStuff;
-                    ApplyMaterial(line, plan);                      // ★ 限定材料：换进台子前把筛选器收紧
+                    // Material filter & style were already synced cleanly via SyncBillFilterAndStyle before JobOnThing ran.
                     line.StuffDef = UftStuffDef(plan.recipe, things);
                     line.WorkAmount = WorkAmountFor(plan.recipe, line.Bill, things, got, line.StuffDef);
                     line.WorkLeft = line.WorkAmount;

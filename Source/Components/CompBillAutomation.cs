@@ -106,10 +106,9 @@ namespace DigitalStorage.Components
         /// <summary>台子认领表按图分桶，放手时要用同一个 map 引用。</summary>
         private Map slotsMap;
 
-        // 左上角提示的聚合缓冲
+        // 左上角提示的聚合缓冲（常规通知交由 CraftNotificationManager 统一限流聚合）
         private readonly Dictionary<string, int> pendingStored = new Dictionary<string, int>();
         private readonly Dictionary<string, int> pendingDropped = new Dictionary<string, int>();
-        private int lastMessageTick = -99999;
 
         private int completedCount;
         private int droppedCount;
@@ -131,6 +130,47 @@ namespace DigitalStorage.Components
         internal IList<CraftPlan> PlansForReading
         {
             get { return plans; }
+        }
+
+        internal List<CraftPlan> PlansInternal
+        {
+            get { return plans; }
+        }
+
+        internal List<CraftJob> JobsInternal
+        {
+            get { return jobs; }
+        }
+
+        internal List<Thing> BenchesInternal
+        {
+            get { return benches; }
+        }
+
+        internal HashSet<Thing> UsedBenchesInternal
+        {
+            get { return usedBenches; }
+        }
+
+        internal Pawn WorkerIfCreated
+        {
+            get { return worker; }
+        }
+
+        internal Dictionary<string, int> PendingStoredInternal
+        {
+            get { return pendingStored; }
+        }
+
+        internal Dictionary<string, int> PendingDroppedInternal
+        {
+            get { return pendingDropped; }
+        }
+
+        internal void SetPickStats(int pickNulls, int claimFails)
+        {
+            lastPickNulls = pickNulls;
+            lastClaimFails = claimFails;
         }
 
         /// <summary>给"添加配方"窗口看的候选配方。</summary>
@@ -303,7 +343,22 @@ namespace DigitalStorage.Components
         {
             if (!CanWork)
             {
-                ReleaseAll();
+                // 停用或断电时释放正在进行的产线与认领，但保持工作台扫描，保证面板列表与范围状态准确。
+                if (TotalLines() > 0 || slotsMap != null || usedBenches.Count > 0)
+                {
+                    ReleaseLinesKeepBenches();
+                }
+
+                if (parent != null && parent.Spawned && !parent.Destroyed && parent.Map != null)
+                {
+                    int ticksGame = Find.TickManager.TicksGame;
+                    if (ticksGame >= nextScanTick)
+                    {
+                        nextScanTick = ticksGame + Math.Max(1, Props.scanIntervalTicks);
+                        RescanBenches(parent.Map);
+                        RecalcWatts();
+                    }
+                }
                 return;
             }
 
@@ -362,30 +417,31 @@ namespace DigitalStorage.Components
         /// </summary>
         private void MergePlayerCraftableRecipes()
         {
+            if (benchDefs == null || benchDefs.Count == 0 || unlocked == null)
+            {
+                return;
+            }
             try
             {
+                HashSet<RecipeDef> seen = new HashSet<RecipeDef>(unlocked);
                 List<RecipeDef> all = DefDatabase<RecipeDef>.AllDefsListForReading;
                 for (int i = 0; i < all.Count; i++)
                 {
                     RecipeDef r = all[i];
-                    if (r == null || r.ProducedThingDef == null) continue;      // 只收有产物的
-                    if (r.researchPrerequisite != null && !r.researchPrerequisite.IsFinished) continue;   // 研究未解锁
-                    if (r.recipeUsers == null || r.recipeUsers.Count == 0) continue;                       // 没有任何工作台，该配方无法被任何建筑制作
-                    // 只在"范围内**已有**的工作台能做这条配方"时才并入（读到了制作点再加）
-                    bool hasBench = false;
-                    for (int k = 0; k < r.recipeUsers.Count && !hasBench; k++)
+                    if (r == null || r.ProducedThingDef == null || seen.Contains(r)) continue;
+                    if (!r.AvailableNow || !CraftUnlocks.IsAutomationCandidate(r)) continue;
+                    List<ThingDef> users = r.recipeUsers;
+                    if (users == null || users.Count == 0) continue;
+                    for (int k = 0; k < users.Count; k++)
                     {
-                        ThingDef u = r.recipeUsers[k];
-                        if (u == null) continue;
-                        for (int b = 0; b < benchDefs.Count; b++)
+                        ThingDef u = users[k];
+                        if (u != null && benchDefs.Contains(u))
                         {
-                            if (benchDefs.Contains(u)) { hasBench = true; break; }
+                            unlocked.Add(r);
+                            seen.Add(r);
+                            break;
                         }
                     }
-                    if (!hasBench) continue;
-                    // MergePlayerCraftableRecipesV2
-                    if (unlocked.Contains(r)) continue;
-                    unlocked.Add(r);
                 }
             }
             catch (Exception ex)
@@ -394,8 +450,9 @@ namespace DigitalStorage.Components
             }
         }
 
-private void RescanBenches(Map map)
+        private void RescanBenches(Map map)
         {
+            if (map == null || parent == null) return;
             if (slotsMap != null && slotsMap != map) ReleaseAll();
             slotsMap = map;
 
@@ -404,25 +461,86 @@ private void RescanBenches(Map map)
 
             int radius = ScanRadius;
             CellRect rect = CellRect.CenteredOn(parent.PositionHeld, radius);
-            List<Thing> all = map.listerThings.ThingsInGroup(ThingRequestGroup.PotentialBillGiver);
+            HashSet<Thing> seen = new HashSet<Thing>();
 
-            for (int i = 0; i < all.Count; i++)
+            List<Thing> all = (map.listerThings != null) ? map.listerThings.ThingsInGroup(ThingRequestGroup.PotentialBillGiver) : null;
+            if (all != null)
             {
-                Thing t = all[i];
-                if (t == null || t.Destroyed || !t.Spawned || t == parent) continue;
-                if (!(t is Building)) continue;
-                if (!(t is IBillGiver)) continue;
-                if (!InScanRange(t, rect)) continue;
-                // 能做东西才收（AllRecipes 见 CanCraft 的注释：不能只看 def.recipes）
-                List<RecipeDef> rs = t.def.AllRecipes;
-                if (rs == null || rs.Count == 0) continue;
+                for (int i = 0; i < all.Count; i++)
+                {
+                    ConsiderBenchForScan(all[i], rect, seen);
+                }
+            }
 
-                benches.Add(t);
-                benchDefs.Add(t.def);
+            // 同步扫描殖民地建筑，兜底动态注入配方或漏入 PotentialBillGiver 的 mod 工作台。
+            List<Building> colonistBuildings = (map.listerBuildings != null) ? map.listerBuildings.allBuildingsColonist : null;
+            if (colonistBuildings != null)
+            {
+                for (int i = 0; i < colonistBuildings.Count; i++)
+                {
+                    ConsiderBenchForScan(colonistBuildings[i], rect, seen);
+                }
             }
 
             CraftUnlocks.MenuRecipes(benchDefs, unlocked, locked);
             MergePlayerCraftableRecipes();   // ★ 通用兼容：并入所有玩家可做的配方
+            CraftPVScheduler.RegisterProxy(this);
+            CraftPVScheduler.InvalidateScannedSet(this);
+        }
+
+        private void ConsiderBenchForScan(Thing val, CellRect rect, HashSet<Thing> seen)
+        {
+            if (val == null || val.Destroyed || !val.Spawned || val == parent) return;
+            if (!(val is Building) || !(val is IBillGiver) || !seen.Add(val)) return;
+            if (!InScanRange(val, rect)) return;
+            List<RecipeDef> allRecipes = (val.def != null) ? val.def.AllRecipes : null;
+            if (allRecipes != null && allRecipes.Count > 0)
+            {
+                benches.Add(val);
+                benchDefs.Add(val.def);
+            }
+        }
+
+        internal void TriggerImmediateRescan()
+        {
+            nextScanTick = 0;
+            if (parent != null && parent.Spawned && !parent.Destroyed && parent.Map != null)
+            {
+                RescanBenches(parent.Map);
+                RecalcWatts();
+            }
+        }
+
+        internal static void RescanAllProxiesOnMap(Map map)
+        {
+            List<Building> buildings = (map != null && map.listerBuildings != null) ? map.listerBuildings.allBuildingsColonist : null;
+            if (buildings == null) return;
+            for (int i = 0; i < buildings.Count; i++)
+            {
+                Building b = buildings[i];
+                if (b == null || b.Destroyed || !b.Spawned) continue;
+                CompBillAutomation comp = b.GetComp<CompBillAutomation>();
+                if (comp != null) comp.TriggerImmediateRescan();
+            }
+        }
+
+        internal static void NotifyProxiesOfBenchChange(Map map, Thing bench, bool immediate)
+        {
+            if (map == null || bench == null) return;
+            List<Building> buildings = (map.listerBuildings != null) ? map.listerBuildings.allBuildingsColonist : null;
+            if (buildings == null) return;
+            for (int i = 0; i < buildings.Count; i++)
+            {
+                Building b = buildings[i];
+                if (b == null || b.Destroyed || !b.Spawned || b == bench) continue;
+                CompBillAutomation comp = b.GetComp<CompBillAutomation>();
+                if (comp == null) continue;
+                CellRect rect = CellRect.CenteredOn(b.PositionHeld, comp.ScanRadius);
+                bool relevant = comp.benches.Contains(bench) || InScanRange(bench, rect);
+                if (!relevant) continue;
+                if (immediate) comp.TriggerImmediateRescan();
+                else comp.nextScanTick = 0;
+            }
         }
 
         /// <summary>
@@ -452,124 +570,7 @@ private void RescanBenches(Map map)
         /// </summary>
         private void SyncLines(Map map)
         {
-            int now = Find.TickManager.TicksGame;
-
-            // ★ 第 2 步：先刷新 Job 状态（根步骤达标 ⇒ Job 完成 + toast）。
-            RefreshJobStates(map, now);
-            RefreshUpstreamGating();       // ★ 最终产物够了 ⇒ 前置停产
-
-            // 台子够不够用：下面"缺料的步骤让位"只在**真的抢台子**时才做
-            bool atLineCap = TotalLines() >= Math.Max(1, Props.maxSlots);
-
-            for (int p = plans.Count - 1; p >= 0; p--)
-            {
-                CraftPlan plan = plans[p];
-
-                // ★ 2026-10-21 用户反馈：「并行上限调小（小于当前在产数）时手不会少，从少往多调正常」。
-                //   原因是这个上限过去**只管加不管收** —— 调小后 want < lines.Count 只会让 room 变负、
-                //   停止补线，已经在手里的线（HasWork）继续干到做完，所以手上的活与"手"都减不下来。
-                //   这里让上限**双向生效**：超出就立刻收线（优闲先收，实在都在干活才从尾部收）。
-                int capNow = Mathf.Max(1, ParallelPerStep);
-                if (plan.lines.Count > capNow) TrimLinesTo(plan, capNow);
-
-                for (int i = plan.lines.Count - 1; i >= 0; i--)
-                {
-                    CraftLine line = plan.lines[i];
-                    Thing b = line.Bench;
-
-                    // ★ 第 2 步（AE2：加工位是**临时占用**的 —— 材料不齐的步骤根本推不下去）：
-                    //   空闲产线在两种情况下让位（**正在做的那一件照做**：HasWork 时一律不动）：
-                    //     ① 这一轮不需要开工了（维持达标 / 挂起 / 做完）——"到位即还台子"；
-                    //     ② 因为**缺料**被挡住超过 2.5 秒，而且台子已经不够用 ——"等料不占位"。
-                    if (!line.HasWork && line.Bill != null)
-                    {
-                        if (IsStarvedForMaterials(line))
-                        {
-                            if (line.BlockedSinceTick <= 0) line.BlockedSinceTick = now;
-                        }
-                        else
-                        {
-                            line.BlockedSinceTick = 0;
-                        }
-
-                        bool yieldForDone = !plan.CanStartNewWork;
-                        bool yieldForStarved = atLineCap && line.BlockedSinceTick > 0
-                            && now - line.BlockedSinceTick >= 150;
-                        if (yieldForDone || yieldForStarved)
-                        {
-                            ReleaseLine(plan, i);
-                            continue;
-                        }
-                    }
-                    else if (line.BlockedSinceTick != 0)
-                    {
-                        line.BlockedSinceTick = 0;
-                    }
-
-                    if (!plan.Maintained || b == null || b.Destroyed || !b.Spawned
-                        || !BenchUsable(b) || !CanCraft(b, plan.recipe))
-                    {
-                        ReleaseLine(plan, i);
-                    }
-                }
-            }
-
-            usedBenches.Clear();
-            lastPickNulls = 0;      // 配线诊断：每轮重新计数
-            lastClaimFails = 0;
-            for (int p = 0; p < plans.Count; p++)
-            {
-                CraftPlan plan = plans[p];
-                for (int i = 0; i < plan.lines.Count; i++)
-                {
-                    if (plan.lines[i].Bench != null) usedBenches.Add(plan.lines[i].Bench);
-                }
-            }
-
-            // ★ 第 2 步：分配顺序 = **上游优先**（中间产物先拿台子，根最后）——
-            //   AE2 里这一步是自然涌现的（拿不到料就跳过），DS 必须显式排。
-            List<CraftPlan> order = JobOrderedPlans();
-
-            int free = Math.Max(1, Props.maxSlots) - TotalLines();
-            for (int p = 0; p < order.Count && free > 0; p++)
-            {
-                CraftPlan plan = order[p];
-                if (!plan.Maintained) continue;
-
-                // 维持数量模式：先按原版计数器数一遍，决定这一轮要不要开新活
-                //（达标 ⇒ wantsWork=false ⇒ 不再配新线；**在产的那几件照做**，与原版 paused 语义一致）
-                RefreshTargetStateIfStale(plan, map);
-                if (!plan.CanStartNewWork) continue;
-
-                // ★ U1 组：并行单元 = 同一个步骤最多同时占几张台子（AE2 的 co-processor）。
-                //   2026-10-21 起玩家可在 gizmo 里调 1..64（默认 64 = 不拦）；真正的拦人的是
-                //   "范围内有几台能做这个配方"和"需求还差几件"，见下面 FreeBenchCountFor / DemandLines。
-                // ★ B1 / FIX-12（审计 2026-10-17）：再叠加 DemandLines —— 做 1 件不该占 3 台。
-                // ★ 2026-10-21 **修 13/15 跑不满**：want 曾经是"还能配几条"（FreeBenchCountFor），
-                //   却拿去和 **已有线数** 比（for i = lines.Count; i < want）。于是"13 条线 + 2 张空台"
-                //   ⇒ want=2、i 从 13 起 ⇒ 循环一次都不进，永远补不上。正确口径：
-                //   want = 这一单**总共**想要几条线（并行上限 ∩ 需求），再加多少由 want - 已有 决定。
-                int demandLines = DemandLines(plan);
-                int want = Mathf.Min(Mathf.Max(1, ParallelPerStep), demandLines);
-                int room = Mathf.Min(want - plan.lines.Count, FreeBenchCountFor(plan.recipe));
-                for (int i = 0; i < room && free > 0; i++)
-                {
-                    if (plan.lines.Count >= demandLines) break;
-
-                    Thing bench = PickBench(plan.recipe);
-                    if (bench == null) { lastPickNulls++; continue; }   // 这个配方在自己范围里没台子（诊断计数）
-
-                    if (!BillBenchClaims.TryClaim(map, bench, this))
-                    {
-                        lastClaimFails++;         // 诊断：被别的代理占着（或认领表里是无主死引用）
-                        usedBenches.Add(bench);   // 别的制作代理占了 ⇒ 本轮别再挑它
-                        continue;
-                    }
-                    usedBenches.Add(bench);
-                    plan.lines.Add(MakeLine(plan, bench));
-                    free--;
-                }
-            }
+            CraftPVScheduler.RunSyncLines(this, map);
         }
 
         /// <summary>
@@ -577,14 +578,14 @@ private void RescanBenches(Map map)
         /// 无限订单没有上限；次数模式按 <c>remaining</c>；维持数量按"离目标还差几件"。
         /// 最小 1 —— 在产的那几件必须能继续做（与原版 paused 不打断已开工的语义一致）。
         /// </summary>
-        private static int DemandLines(CraftPlan plan)
+        internal static int DemandLines(CraftPlan plan)
         {
             if (plan.mode == CraftPlan.ModeForever) return int.MaxValue;
             if (plan.mode == CraftPlan.ModeCount) return Math.Max(1, plan.remaining);
             return Math.Max(1, plan.targetCount - plan.countedCount);
         }
 
-        private CraftLine MakeLine(CraftPlan plan, Thing bench)
+        internal CraftLine MakeLine(CraftPlan plan, Thing bench)
         {
             CraftLine line = new CraftLine();
             line.Plan = plan;
@@ -600,6 +601,7 @@ private void RescanBenches(Map map)
             stack.AddBill(bill);        // 顺带把 bill.billStack 指过去（Bill.Map / DeletedOrDereferenced 要用）
             line.Bill = bill;
             line.TempStack = stack;
+            BillProbe.SyncBillFilterAndStyle(plan, bill);
             return line;
         }
 
@@ -631,25 +633,35 @@ private void RescanBenches(Map map)
             plan.lines.RemoveAt(i);
         }
 
-        /// <summary>放手全部（断电 / 关掉 / 拆除 / 换图）。</summary>
-        public void ReleaseAll()
+        /// <summary>释放所有产线与认领，但保留已扫描的工作台与解锁配方列表。</summary>
+        internal void ReleaseLinesKeepBenches()
         {
             for (int p = 0; p < plans.Count; p++)
             {
                 CraftPlan plan = plans[p];
+                if (plan == null || plan.lines == null || plan.lines.Count == 0) continue;
                 for (int i = plan.lines.Count - 1; i >= 0; i--) plan.lines[i].ClearAll();
                 plan.lines.Clear();
             }
-            if (slotsMap != null) BillBenchClaims.ReleaseAll(slotsMap, this);
-            slotsMap = null;
-            benches.Clear();
+            if (slotsMap != null)
+            {
+                BillBenchClaims.ReleaseAll(slotsMap, this);
+                slotsMap = null;
+            }
             usedBenches.Clear();
             demandPlans.Clear();
             pendingStored.Clear();
             pendingDropped.Clear();
         }
 
-        private int TotalLines()
+        /// <summary>放手全部（断电 / 关掉 / 拆除 / 换图）。</summary>
+        public void ReleaseAll()
+        {
+            ReleaseLinesKeepBenches();
+            benches.Clear();
+        }
+
+        internal int TotalLines()
         {
             int n = 0;
             for (int p = 0; p < plans.Count; p++) n += plans[p].lines.Count;
@@ -669,19 +681,35 @@ private void RescanBenches(Map map)
             return giver.CurrentlyUsableForBills() && !bench.IsBurning();
         }
 
-        /// <summary>这种建筑能不能做这个配方（= 台子解锁配方的判据，与菜单同源）。</summary>
+        private static readonly Dictionary<ThingDef, HashSet<RecipeDef>> BenchRecipeCache =
+            new Dictionary<ThingDef, HashSet<RecipeDef>>();
+        private static readonly Dictionary<ThingDef, int> BenchRecipeCountStamp =
+            new Dictionary<ThingDef, int>();
+
+        /// <summary>这种建筑能不能做这个配方（= 台子解锁配方的判据，与菜单同源；按 ThingDef 做 O(1) 缓存）。</summary>
         internal static bool CanCraft(Thing bench, RecipeDef recipe)
         {
             if (bench == null || recipe == null || bench.def == null) return false;
             // AllRecipes：合并"XML 显式 <recipes>"与"产品 def 的 recipeMaker ⇒ recipeUsers"两路。
             // 用 def.recipes 会漏掉后者（工作台的配方绝大多数在后一路）。
-            List<RecipeDef> list = bench.def.AllRecipes;
-            if (list == null) return false;
-            for (int i = 0; i < list.Count; i++)
+            List<RecipeDef> allRecipes = bench.def.AllRecipes;
+            if (allRecipes == null || allRecipes.Count == 0) return false;
+            ThingDef def = bench.def;
+            HashSet<RecipeDef> set;
+            int cachedCount;
+            if (!BenchRecipeCache.TryGetValue(def, out set)
+                || !BenchRecipeCountStamp.TryGetValue(def, out cachedCount)
+                || cachedCount != allRecipes.Count)
             {
-                if (list[i] == recipe) return true;
+                set = new HashSet<RecipeDef>();
+                for (int i = 0; i < allRecipes.Count; i++)
+                {
+                    if (allRecipes[i] != null) set.Add(allRecipes[i]);
+                }
+                BenchRecipeCache[def] = set;
+                BenchRecipeCountStamp[def] = allRecipes.Count;
             }
-            return false;
+            return set.Contains(recipe);
         }
 
         /// <summary>范围内能做这个配方的工作台数量（**不管可用性**，面板显示"共几台"用）。</summary>
@@ -746,82 +774,11 @@ private void RescanBenches(Map map)
 
         private void AdvanceAll(Pawn w, Map map, int now)
         {
-            float speedMult = Math.Max(0.01f, Props.workSpeedMult) * OverclockSpeedMult;
-
-            // 整个"干活"阶段借一次地图：里面会跑原版 StatPart 链（速度/效率）、品质生成、
-            // bill 通知回调、RecordsUtility…它们都可能读 pawn.Map / MapHeld ——
-            // 2026-10-03 实机就因为"出作用域后调了这类东西"炸过 ArgumentNullException（null 字典键）。
-            // 逐任务借还是整个 tick 借一次？与 CompDigitalWorker 同一口径：**整个 tick 一次**。
-            DigitalWorkerScope.Enter(w, map, parent.PositionHeld);
-            try
-            {
-                for (int p = 0; p < plans.Count; p++)
-                {
-                    CraftPlan plan = plans[p];
-                    for (int i = plan.lines.Count - 1; i >= 0; i--)
-                    {
-                        CraftLine line = plan.lines[i];
-                        if (!line.HasWork) continue;
-
-                        if (!StillValid(plan, line, map))
-                        {
-                            line.ClearWork();
-                            line.NextAcquireTick = 0;
-                            line.BlockKey = null;
-                            continue;
-                        }
-
-                        line.WorkLeft -= Math.Max(0f, line.BaseRate) * speedMult;
-
-                        try
-                        {
-                            line.Bill.Notify_PawnDidWork(w);   // 原版 DoRecipeWork:104（Bill_Production 是空实现）
-                        }
-                        catch (Exception)
-                        {
-                            // 子类可能重写；它抛异常不该弄死我们的 tick
-                        }
-
-                        if (line.WorkLeft > 0f) continue;
-
-                        CraftResult result;
-                        try
-                        {
-                            result = BillCraftFunnel.TryComplete(this, plan, line, map, w);
-                        }
-                        catch (Exception e)
-                        {
-                            Log.ErrorOnce("[DigitalStorage] 制作代理结算异常（丢弃这一轮，料未扣）：" + e, 882244);
-                            line.ClearWork();
-                            line.NextAcquireTick = now + 300;
-                            continue;
-                        }
-
-                        if (result == CraftResult.NoBudget)
-                        {
-                            line.WorkLeft = 0f;      // 活干完了、只差预算 ⇒ 保留进度，下一 tick 再收尾
-                            continue;
-                        }
-
-                        line.ClearWork();
-                        line.NextAcquireTick = 0;
-
-                        if (plan.Done)
-                        {
-                            NotifyPlanDone(plan);
-                            break;                   // 这条配方做完了：本 tick 不再管它的线（SyncLines 会收）
-                        }
-                    }
-                }
-            }
-            finally
-            {
-                DigitalWorkerScope.Exit(w);
-            }
+            CraftPVScheduler.RunAdvanceAll(this, w, map, now);
         }
 
         /// <summary>这条线这一轮还作不作数（台子 / 电量 / 配方解锁 / 原料都还在）。</summary>
-        private static bool StillValid(CraftPlan plan, CraftLine line, Map map)
+        internal static bool StillValid(CraftPlan plan, CraftLine line, Map map)
         {
             // 用 Maintained 而不是 CanStartNewWork：维持数量模式"达标暂停"时，
             // **在产的那几件要让它做完**（原版 paused 也只挡"开始新活"，不打断已开工的）。
@@ -846,32 +803,7 @@ private void RescanBenches(Map map)
 
         private void ProbeAll(Map map, Pawn w, int now)
         {
-            int probes = Math.Max(1, Props.maxProbesPerTick);
-            for (int p = 0; p < plans.Count && probes > 0; p++)
-            {
-                CraftPlan plan = plans[p];
-                if (!plan.Maintained) continue;
-                if (!plan.CanStartNewWork) continue;   // 维持数量：达标了就别开新活（在产的照做）
-
-                for (int i = 0; i < plan.lines.Count && probes > 0; i++)
-                {
-                    CraftLine line = plan.lines[i];
-                    if (line.HasWork || now < line.NextAcquireTick) continue;
-                    probes--;
-                    try
-                    {
-                        BillProbe.TryAcquire(this, plan, line, map, w, now);
-                    }
-                    catch (Exception e)
-                    {
-                        // 一条线出问题不该让整台建筑每 tick 刷红字（实机炸过一次：诊断里的活动区判定）
-                        Log.ErrorOnce("[DigitalStorage] 制作代理取活异常（已跳过这条线，5 秒后重试）：" + e, 881133);
-                        line.ClearWork();
-                        line.BlockKey = "DS_BA_NoBill";
-                        line.NextAcquireTick = now + 300;
-                    }
-                }
-            }
+            CraftPVScheduler.RunProbeAll(this, map, w, now);
         }
 
         /// <summary>资质载体（懒建）。造失败要退避 —— 否则会每 tick 跑一次 <c>PawnGenerator</c>。</summary>
@@ -946,32 +878,27 @@ private void RescanBenches(Map map)
         /// </summary>
         private int CountProductsInCoreAndMap(CraftPlan plan, Map map)
         {
-            if (plan == null || plan.recipe == null || plan.recipe.products == null) return 0;
+            if (plan == null || map == null) return 0;
+            List<ThingDefCountClass> products = (plan.recipe != null) ? plan.recipe.products : null;
+            if (products == null || products.Count == 0) return 0;
 
             int total = 0;
-            List<ThingDef> countedDefs = new List<ThingDef>();
 
-            // ── ① 核心容器内 ──
-            if (map != null)
+            // ── ① 核心容器内（O(1) CoreInventoryIndex 查询）──
+            List<IHaulSource> sources = (map.haulDestinationManager != null) ? map.haulDestinationManager.AllHaulSourcesListForReading : null;
+            if (sources != null)
             {
-                List<Building_StorageCore> cores = CoreFinder.AllUsableCores(map);
-                if (cores != null)
+                for (int i = 0; i < sources.Count; i++)
                 {
-                    for (int c = 0; c < cores.Count; c++)
+                    Building_StorageCore core = sources[i] as Building_StorageCore;
+                    if (core != null && core.IsUsableNow)
                     {
-                        Building_StorageCore core = cores[c];
-                        if (core == null) continue;
-                        ThingOwner held = core.GetDirectlyHeldThings();
-                        if (held == null) continue;
-                        for (int k = 0; k < plan.recipe.products.Count; k++)
+                        for (int j = 0; j < products.Count; j++)
                         {
-                            ThingDefCountClass prod = plan.recipe.products[k];
-                            if (prod == null || prod.thingDef == null) continue;
-                            for (int h = 0; h < held.Count; h++)
+                            ThingDef prodDef = (products[j] != null) ? products[j].thingDef : null;
+                            if (prodDef != null)
                             {
-                                Thing th = held[h];
-                                if (th == null || th.def != prod.thingDef) continue;
-                                total += th.stackCount;
+                                total += CoreInventoryIndex.CountRawInCore(core, prodDef);
                             }
                         }
                     }
@@ -979,27 +906,27 @@ private void RescanBenches(Map map)
             }
 
             // ── ② 地图上的散落物（核心不收时产物会落地；避免和①重复：核心里的东西不在 ListerThings 里）──
-            if (map != null && map.listerThings != null)
+            if (map.listerThings != null)
             {
-                for (int k = 0; k < plan.recipe.products.Count; k++)
+                for (int j = 0; j < products.Count; j++)
                 {
-                    ThingDefCountClass prod = plan.recipe.products[k];
-                    if (prod == null || prod.thingDef == null) continue;
-                    List<Thing> onMap = map.listerThings.ThingsOfDef(prod.thingDef);
-                    if (onMap == null) continue;
-                    for (int i = 0; i < onMap.Count; i++)
+                    ThingDef prodDef = (products[j] != null) ? products[j].thingDef : null;
+                    if (prodDef == null) continue;
+                    List<Thing> ground = map.listerThings.ThingsOfDef(prodDef);
+                    if (ground == null) continue;
+                    for (int m = 0; m < ground.Count; m++)
                     {
-                        Thing th = onMap[i];
-                        if (th == null || !th.Spawned) continue;      // 只在图上的（容器里的 Spawned=false）
-                        total += th.stackCount;
+                        Thing g = ground[m];
+                        if (g != null && g.Spawned)
+                        {
+                            total += g.stackCount;
+                        }
                     }
                 }
             }
 
             return total;
         }
-        /// <summary>
-        /// ★ 产物刚入库时**立刻**重数一次（不等下一 tick、也不等 30 tick 节流）。
         /// <summary>
         /// ★ 产物刚入库时**立刻**重数一次 —— 整个 mod 里**唯一**会立刻扫描的时机。
         /// <para>扫描频率设计（用户定案："不要一直循环数，造好一次扫一次"）：</para>
@@ -1013,7 +940,11 @@ private void RescanBenches(Map map)
         {
             if (plan == null || plan.mode != CraftPlan.ModeTarget) return;
             Map map = (parent != null && parent.Spawned) ? parent.Map : null;
-            if (map == null) return;
+            if (map == null)
+            {
+                plan.wantsWork = plan.countedCount < plan.targetCount;
+                return;
+            }
             plan.countedCount = Math.Max(0, CountProductsInCoreAndMap(plan, map));
             plan.countedTick = Find.TickManager.TicksGame;
             plan.wantsWork = plan.UpdateTargetState(plan.countedCount);
@@ -1028,41 +959,15 @@ private void RescanBenches(Map map)
                 return;
             }
 
-            // 30 tick 节流（≈0.5 秒）—— 这是**调度侧**的兜底扫描。
-            // "造完立刻扫"走 RecountNow（产物入库时调用），不靠这里。
-            int now = Find.TickManager.TicksGame;
-            if (plan.countedTick > 0 && now - plan.countedTick < 30) return;
-
-            Bill_Production bill = CountingBill(plan, map);
-            if (bill == null || bill.Map == null)
+            int ticksGame = Find.TickManager.TicksGame;
+            if (plan.countedTick <= 0 || ticksGame - plan.countedTick >= 30)
             {
-                // 台子拆了 / 换图了 ⇒ 丢掉计数 bill（下次重建）。
-                // ★ 修复：这里**不能**判成"不开工" —— 数不到 ≠ 已达标。
-                //   原来写 wantsWork=false ⇒ StepSatisfied 立刻为真 ⇒ Job 被判完成、
-                //   整棵树的订单被剪掉（实机表现："任务毫无规律地消失"）。
-                //   现在让它继续尝试：真没台子时面板会显示"范围内没有可用的工作台"。
-                plan.CountBill = null;
-                plan.CountStack = null;
-                plan.countedCount = 0;
-                plan.countedTick = now;
-                plan.wantsWork = true;
-                return;
+                int count = (map != null) ? CountProductsInCoreAndMap(plan, map) : 0;
+                count = Math.Max(0, count);
+                plan.countedCount = count;
+                plan.countedTick = ticksGame;
+                plan.wantsWork = plan.UpdateTargetState(count);
             }
-
-            bill.targetCount = plan.targetCount;
-            bill.pauseWhenSatisfied = plan.pauseWhenSatisfied;
-            bill.unpauseWhenYouHave = plan.ResumeAt;
-
-            // ★★ 自己数产物（不再依赖原版 CountProducts）。
-            //   实测存档：核心里明明有 DS_TreeX_T1B × 26，而 targetCount=1 的订单显示 0/1
-            //   ⇒ 原版计数器在这条数据上返回 0（它的 CountValidThing 里有 Fogged(PositionHeld)
-            //     这类**容器内物品位置无效**的检查，核心里的东西数不到）。
-            //   原注释"CountProducts 自己扫 haul source ⇒ 核心里的产物天然算进去"是不成立的。
-            int counted = CountProductsInCoreAndMap(plan, map);
-
-            plan.countedCount = Math.Max(0, counted);
-            plan.countedTick = now;
-            plan.wantsWork = plan.UpdateTargetState(plan.countedCount);
         }
 
         /// <summary>这个配方能不能用"维持数量"（原版同一判据：单产物且无特殊产物）。</summary>
@@ -1391,30 +1296,68 @@ private void RescanBenches(Map map)
         /// 就按新数量把整棵依赖树重新派生一遍（上游各步的需求量跟着涨/降）。
         /// 不是根（独立订单 / 上游步骤）就什么都不做。
         /// </summary>
+        internal void WakePlanAfterTargetChange(CraftPlan plan, bool clearSuspend)
+        {
+            if (plan == null) return;
+            CraftPVScheduler.ClearPlanBlock(plan);
+            if (plan.mode != CraftPlan.ModeTarget) return;
+
+            if (clearSuspend) plan.suspended = false;
+            plan.paused = false;
+            plan.countedTick = 0;
+
+            RecountNow(plan);
+
+            // Clear backoff on any subordinate steps of active jobs rooted at this plan.
+            if (jobs != null && plan.recipe != null)
+            {
+                for (int i = 0; i < jobs.Count; i++)
+                {
+                    CraftJob job = jobs[i];
+                    if (job == null || !job.Active || job.rootRecipe != plan.recipe) continue;
+                    if (job.steps == null) continue;
+                    for (int s = 1; s < job.steps.Count; s++)
+                    {
+                        CraftJobStep step = job.steps[s];
+                        CraftPlan subPlan = (step != null && step.recipe != null) ? CraftTree.FindPlan(this, step.recipe) : null;
+                        if (subPlan != null) CraftPVScheduler.ClearPlanBlock(subPlan);
+                    }
+                }
+            }
+        }
+
         internal void NotifyRootCountChanged(CraftPlan plan)
         {
-            if (plan == null || plan.recipe == null) return;
+            if (plan == null) return;
+            try
+            {
+                if (plan.recipe == null) return;
 
-            CraftJob job = AnyJobForRecipe(plan.recipe);
-            if (job == null) return;
-            if (job.rootRecipe != plan.recipe) return;      // 只处理"根"
+                CraftJob job = AnyJobForRecipe(plan.recipe);
+                if (job == null) return;
+                if (job.rootRecipe != plan.recipe) return;      // 只处理"根"
 
-            // 根的新数量：维持看 targetCount，次数看 remaining，无限不参与
-            int want;
-            if (plan.mode == CraftPlan.ModeTarget) want = Mathf.Max(1, plan.targetCount);
-            else if (plan.mode == CraftPlan.ModeCount) want = Mathf.Max(1, plan.remaining);
-            else return;
+                // 根的新数量：维持看 targetCount，次数看 remaining，无限不参与
+                int want;
+                if (plan.mode == CraftPlan.ModeTarget) want = Mathf.Max(1, plan.targetCount);
+                else if (plan.mode == CraftPlan.ModeCount) want = Mathf.Max(1, plan.remaining);
+                else return;
 
-            job.wanted = want;
+                job.wanted = want;
 
-            CraftJobStep rootStep = (job.steps != null && job.steps.Count > 0) ? job.steps[0] : null;
-            if (rootStep == null) return;
-            rootStep.needCount = want;
-            rootStep.crafts = Mathf.Max(1, Mathf.CeilToInt((float)want / Mathf.Max(1, CraftTree.YieldOf(plan.recipe, rootStep.product))));
+                CraftJobStep rootStep = (job.steps != null && job.steps.Count > 0) ? job.steps[0] : null;
+                if (rootStep == null) return;
+                rootStep.needCount = want;
+                rootStep.crafts = Mathf.Max(1, Mathf.CeilToInt((float)want / Mathf.Max(1, CraftTree.YieldOf(plan.recipe, rootStep.product))));
 
-            // 上游是按"连中间产物一起做"建的树吗？用"steps 里有上游"来判断（有就保持、没有就别硬加）
-            bool withIntermediates = job.steps.Count > 1;
-            DeriveJobSteps(job, rootStep, withIntermediates);
+                // 上游是按"连中间产物一起做"建的树吗？用"steps 里有上游"来判断（有就保持、没有就别硬加）
+                bool withIntermediates = job.steps.Count > 1;
+                DeriveJobSteps(job, rootStep, withIntermediates);
+            }
+            finally
+            {
+                WakePlanAfterTargetChange(plan, true);
+            }
         }
 
         /// <summary>
@@ -1521,17 +1464,16 @@ private void RescanBenches(Map map)
                 }
                 else if (rootIsTarget)
                 {
-                    // ★ 用户定案（2026-10）：**根是「维持」⇒ 整棵树都用「维持」**（库存链）。
-                    //   中间产物被下游吃掉后会自动补做。
+                    // Subordinate target-mode steps must maintain exact needCount for the parent job
+                    // instead of locking at ResumeAt (60%) hysteresis when a sibling step consumes some stock.
                     plan.SetTarget(need);
-                    plan.pauseWhenSatisfied = true;
+                    plan.pauseWhenSatisfied = false;
                 }
                 else
                 {
-                    // 根是次数/无限 ⇒ 上游用「次数」：按需求量**精确做满即停**，不因被吃掉而补做
-                    //（原来上游一律"维持" ⇒ 互相吃掉又补做，实机出现过 21/9/11 这种暴涨）。
+                    // Subordinate count-mode step: remaining is craft iterations (step.crafts), not item count (step.needCount).
                     plan.mode = CraftPlan.ModeCount;
-                    plan.remaining = need;
+                    plan.remaining = Mathf.Max(1, step.crafts);
                     plan.pauseWhenSatisfied = false;
                 }
                 plan.paused = false;
@@ -1631,7 +1573,7 @@ private void RescanBenches(Map map)
         }
 
         /// <summary>刷新 Job 状态：根步骤达标 ⇒ Finished + toast（AE2 的 FinishedJobToast）。完成判据只看根。</summary>
-        private void RefreshJobStates(Map map, int now)
+        internal void RefreshJobStates(Map map, int now)
         {
             if (jobs == null) jobs = new List<CraftJob>();
             for (int i = jobs.Count - 1; i >= 0; i--)
@@ -1678,51 +1620,73 @@ private void RescanBenches(Map map)
         /// <para>"够了"的判据按根的三个模式各算各的（<see cref="CountSatisfied"/>）：
         /// 维持 ⇒ 库里已到 targetCount；次数 ⇒ 剩余为 0；无限 ⇒ 永远不算够。</para>
         /// </summary>
-        private void RefreshUpstreamGating()
+        internal void RefreshUpstreamGating()
         {
             if (plans == null || plans.Count == 0) return;
-            if (jobs == null) jobs = new List<CraftJob>();
+            if (jobs == null || jobs.Count == 0)
+            {
+                // Never overwrite manual suspend state on standalone plans.
+                return;
+            }
 
-            // ★ 不依赖 jobs 列表（根一达标 RefreshJobStates 就把 Job 移除了，那时上游订单还在，
-            //   仍然要停产）—— 直接遍历订单，按"是不是某棵树的根"来判断。
             for (int i = 0; i < plans.Count; i++)
             {
                 CraftPlan plan = plans[i];
                 if (plan == null || plan.recipe == null) continue;
+                RecipeDef recipe = plan.recipe;
 
-                CraftJob owner = AnyJobForRecipe(plan.recipe);
-                bool isRoot = (owner != null) && (owner.rootRecipe == plan.recipe);
-                bool isUpstream = (owner != null) && !isRoot;
+                bool isRootOfAny = false;
+                bool isSubOfAny = false;
+                bool allSubOwnersSatisfied = true;
 
-                // ① 根：要做了就解除自己的暂停
-                if (isRoot)
+                for (int j = 0; j < jobs.Count; j++)
+                {
+                    CraftJob job = jobs[j];
+                    if (job == null || !job.Active) continue;
+                    if (job.rootRecipe == recipe)
+                    {
+                        isRootOfAny = true;
+                        continue;
+                    }
+                    int idx = job.IndexOfRecipe(recipe);
+                    if (idx > 0)
+                    {
+                        isSubOfAny = true;
+                        CraftPlan rootPlan = CraftTree.FindPlan(this, job.rootRecipe);
+                        if (rootPlan == null || !CountSatisfied(rootPlan))
+                        {
+                            allSubOwnersSatisfied = false;
+                        }
+                    }
+                }
+
+                if (isRootOfAny)
                 {
                     if (!CountSatisfied(plan)) plan.paused = false;
                     continue;
                 }
 
-                // ② 上游步骤：它所属的树里根达标了 ⇒ 停产
-                if (isUpstream)
+                if (isSubOfAny)
                 {
-                    CraftPlan rootPlan = CraftTree.FindPlan(this, owner.rootRecipe);
-                    bool rootSatisfied = (rootPlan != null) && CountSatisfied(rootPlan);
-                    if (rootSatisfied && !plan.suspended) plan.suspended = true;    // ★ 最终产物够了 ⇒ 前置停产
-                    else if (!rootSatisfied && plan.suspended) plan.suspended = false;
-                    continue;
+                    if (allSubOwnersSatisfied && !plan.suspended)
+                    {
+                        plan.suspended = true;
+                    }
+                    else if (!allSubOwnersSatisfied)
+                    {
+                        if (plan.suspended) plan.suspended = false;
+                        // Prevent 40% ResumeAt hysteresis deadlock on subordinate steps:
+                        // e.g. GravlitePanel reached 205/200 (paused=true), sibling step consumed 10 -> 195/200 (> ResumeAt 120),
+                        // leaving parent Gravcore permanently starved at 195/200.
+                        if (!CountSatisfied(plan) && plan.paused)
+                        {
+                            plan.paused = false;
+                            plan.countedTick = 0;
+                        }
+                    }
                 }
-
-                // ③ ★ 不是任何树的成员 —— 从"合成树"对话框加的树就是一条条独立订单（实测踩过）。
-                //    这种情况用**配方依赖**判断：下游某条订单已经达标 ⇒ 这条不再生产。
-                bool consumed = false;
-                HashSet<RecipeDef> downstream = CollectDownstream(plan.recipe);
-                foreach (RecipeDef down in downstream)
-                {
-                    if (down == plan.recipe) continue;
-                    CraftPlan dp = CraftTree.FindPlan(this, down);
-                    if (dp != null && CountSatisfied(dp)) { consumed = true; break; }
-                }
-                if (consumed && !plan.suspended) plan.suspended = true;
-                else if (!consumed && plan.suspended) plan.suspended = false;
+                // Standalone plans not in any active CraftJob are intentionally untouched so
+                // manual Suspend / Suspend All works reliably and independent upstream plans stay running.
             }
         }
 
@@ -2088,7 +2052,8 @@ private void RescanBenches(Map map)
             if (cachedWatts < 0f) return;
             CompPowerTrader p = parent.TryGetComp<CompPowerTrader>();
             if (p == null) return;
-            float want = -cachedWatts;
+            float mult = DigitalStorage.Settings.DigitalStorageSettings.powerMultiplier;
+            float want = -(cachedWatts * mult);
             if (!Mathf.Approximately(p.PowerOutput, want)) p.PowerOutput = want;
         }
 
@@ -2115,56 +2080,39 @@ private void RescanBenches(Map map)
 
         
 
-        /// <summary>记一笔产物（给左上角提示聚合）。<paramref name="stored"/> = 已进核心。</summary>
+        /// <summary>记一笔产物（已入库静默计数，异常落地交由 <see cref="CraftNotificationManager"/> 聚合限流告警）。</summary>
         internal void NoteProduct(Thing p, bool stored)
         {
             if (p == null) return;
-            string key = BillCraftFunnel.DescribeProduct(p);
-            int amount = Math.Max(1, p.stackCount);
-
-            Dictionary<string, int> map = stored ? pendingStored : pendingDropped;
-            int cur;
-            map.TryGetValue(key, out cur);
-            map[key] = cur + amount;
-
-            if (stored) completedCount++;
-            else droppedCount++;
+            if (stored)
+            {
+                completedCount++;
+                return;
+            }
+            droppedCount++;
+            CraftNotificationManager.RecordDropped(this, p);
         }
 
-        /// <summary>某条配方的订单做完（次数模式清零）时提示一次。</summary>
+        /// <summary>某条配方的独立次数订单做完时提示一次（CraftJob 成员交由 DS_JOB_Done 统一播报）。</summary>
         internal void NotifyPlanDone(CraftPlan plan)
         {
             if (plan == null || plan.recipe == null) return;
-            Messages.Message("DS_BA_PlanDone".Translate(plan.recipe.LabelCap, plan.completed),
-                new TargetInfo(parent.PositionHeld, parent.MapHeld), MessageTypeDefOf.TaskCompletion, false);
+            if (plan.FromJob || AnyJobForRecipe(plan.recipe) != null) return;
+
+            LookTargets target = (parent != null)
+                ? new LookTargets(new TargetInfo(parent.PositionHeld, parent.MapHeld, false))
+                : LookTargets.Invalid;
+            Messages.Message(
+                "DS_BA_PlanDone".Translate(plan.recipe.LabelCap, plan.completed),
+                target,
+                CraftNotificationManager.PickPlanDoneMessageType(),
+                false);
         }
 
-        /// <summary>
-        /// 按 <see cref="CompProperties_BillAutomation.messageIntervalTicks"/> 的节奏，把这段时间做好的产物
-        /// 汇成**一条**左上角消息（用户拍板：产物直塞核心 + 左上角弹提示）。品质信在生成时被抑制，
-        /// 品质信息用"传奇 XX"补在这里。
-        /// </summary>
+        /// <summary>按全图聚合窗口与双冷却刷新落地告警。</summary>
         private void FlushMessages(int now)
         {
-            if (pendingStored.Count == 0 && pendingDropped.Count == 0) return;
-            if (now - lastMessageTick < Math.Max(0, Props.messageIntervalTicks)) return;
-            lastMessageTick = now;
-
-            string stored = BuildList(pendingStored);
-            string dropped = BuildList(pendingDropped);
-
-            TargetInfo look = new TargetInfo(parent.PositionHeld, parent.MapHeld);
-            if (stored != null)
-            {
-                Messages.Message("DS_BA_Done".Translate(stored), look, MessageTypeDefOf.TaskCompletion, false);
-            }
-            if (dropped != null)
-            {
-                Messages.Message("DS_BA_DoneDropped".Translate(dropped), look, MessageTypeDefOf.CautionInput, false);
-            }
-
-            pendingStored.Clear();
-            pendingDropped.Clear();
+            CraftNotificationManager.TickFlush(this, now);
         }
 
         private static string BuildList(Dictionary<string, int> map)
@@ -2306,6 +2254,16 @@ private void RescanBenches(Map map)
                 Props.workSpeedMult.ToString("0.0"), OverclockSpeedMult.ToString("0"),
                 Props.skillLevel).ToString();
             if (benches.Count == 0) s += "DS_BA_InspectNoBench".Translate().ToString();
+            string label = RangeLabel();
+            if (!string.IsNullOrEmpty(label) && s.Contains("13×13"))
+            {
+                s = s.Replace("13×13", label);
+            }
+            if (benches.Count > 0 && Powered && enabled)
+            {
+                string rangePart = !string.IsNullOrEmpty(label) ? (" · 范围 " + label) : "";
+                s += rangePart + " · 工作台 " + benches.Count + " 台";
+            }
             return s;
         }
 
@@ -2321,10 +2279,13 @@ private void RescanBenches(Map map)
             //   只做越界纠正：老存档的键叫 billAutoParallelUnits（1+8=9 那套），读不到新键时就是默认 64。
             parallelStepCap = Mathf.Clamp(parallelStepCap, 1, MaxParallelStepCap);
             RecalcWatts();
+            TriggerImmediateRescan();
+            CraftPVScheduler.RegisterProxy(this);
         }
 
         public override void PostDeSpawn(Map map, DestroyMode mode = DestroyMode.Vanish)
         {
+            CraftPVScheduler.UnregisterProxy(this, map);
             base.PostDeSpawn(map, mode);
             if (slotsMap == null) slotsMap = map;
             ReleaseAll();
@@ -2359,17 +2320,34 @@ private void RescanBenches(Map map)
             return (r * 2 + 1) + "x" + (r * 2 + 1);
         }
 
-        /// <summary>档位轮换：默认 → +0/4/9/17 → 全图 → 默认。</summary>
+        /// <summary>档位轮换：默认 → +4/9/17 → 全图 → 默认。</summary>
         internal void CycleRange()
         {
-            int d = EffectiveScanRadius;
-            int[] seq = new int[] { RangeDefault, d, d + 4, d + 9, d + 17, RangeWholeMap };
-            int at = 0;
-            for (int i = 0; i < seq.Length; i++) { if (seq[i] == rangeOverride) { at = i; break; } }
-            rangeOverride = seq[(at + 1) % seq.Length];
+            int eff = EffectiveScanRadius;
+            int[] steps = new int[] { RangeDefault, eff + 4, eff + 9, eff + 17, RangeWholeMap };
+            int idx = -1;
+            for (int i = 0; i < steps.Length; i++)
+            {
+                if (steps[i] == rangeOverride)
+                {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0)
+            {
+                // Legacy save may have stored rangeOverride == eff; advance directly to eff + 4.
+                idx = 0;
+            }
+            rangeOverride = steps[(idx + 1) % steps.Length];
+            TriggerImmediateRescan();
         }
 
-        internal void SetRange(int r) { rangeOverride = (r == RangeWholeMap) ? RangeWholeMap : Math.Max(0, Math.Min(60, r)); }
+        internal void SetRange(int r)
+        {
+            rangeOverride = (r == RangeWholeMap) ? RangeWholeMap : Math.Max(0, Math.Min(60, r));
+            TriggerImmediateRescan();
+        }
 public override void PostExposeData()
         {
             Scribe_Values.Look(ref rangeOverride, "dsRangeOverride", RangeDefault);

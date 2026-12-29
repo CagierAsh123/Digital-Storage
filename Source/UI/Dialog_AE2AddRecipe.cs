@@ -43,6 +43,7 @@ namespace DigitalStorage.UI
             this.draggable = true;
             this.resizeable = true;   // ★ 第 11 轮：可缩放（布局全按 rect 算，能自适应）
             this.doWindowBackground = false;
+            if (comp != null) comp.TriggerImmediateRescan();
         }
 
         public override Vector2 InitialSize { get { return new Vector2(560f, 520f); } }   // ★ 460→560：材料/风格按钮要放长材料名
@@ -344,37 +345,67 @@ namespace DigitalStorage.UI
 
         private void Submit()
         {
+            if (comp == null || sel == null) return;
+
             int want = (rootMode == 2) ? 1 : Mathf.Max(1, count);
+
+            // Pre-configure root plan BEFORE SubmitJob so DeriveJobSteps reads the true rootMode
+            // instead of defaulting rootIsTarget=true when the plan didn't exist yet.
+            CraftPlan existingPlan = CraftTree.FindPlan(comp, sel);
+            bool createdTempRoot = (existingPlan == null);
+            if (createdTempRoot)
+            {
+                comp.AddPlan(sel);
+                existingPlan = CraftTree.FindPlan(comp, sel);
+            }
+
+            if (existingPlan != null)
+            {
+                ApplyRootConfig(existingPlan, rootMode, want, stuff, style);
+            }
+
             CraftJob job = comp.SubmitJob(sel, null, want, true);
-            if (job == null) return;   // 被容量闸门拒绝时 SubmitJob 已经给过提示
+            if (job == null)
+            {
+                if (createdTempRoot && existingPlan != null && comp.PlansForReading != null)
+                {
+                    comp.PlansForReading.Remove(existingPlan);
+                }
+                return;   // 被容量闸门拒绝时 SubmitJob 已经给过提示
+            }
 
             CraftPlan root = CraftTree.FindPlan(comp, sel);
             if (root != null)
             {
-                if (stuff != null) root.allowedStuff = stuff;
-                if (style != null) root.styleDef = style;
-                // ★ 修"只要一个却做了五个"：数量 N 必须用**次数模式**（做满 N 件就停），
-                //   而不是"维持 N"——维持模式在没开「达标即暂停」时会一直做下去（原版语义）。
-                if (rootMode == 2)   // 无限
-                {
-                    root.SetForever();
-                }
-                else if (rootMode == 1)   // 次数：做满就停
-                {
-                    root.mode = CraftPlan.ModeCount;
-                    root.remaining = Mathf.Max(1, want);
-                    root.suspended = false;
-                }
-                else   // 维持（默认）：保持库里有 N 件，被用掉自动补做
-                {
-                    root.SetTarget(Mathf.Max(1, want));
-                    root.pauseWhenSatisfied = true;
-                }
-
+                ApplyRootConfig(root, rootMode, want, stuff, style);
             }
-            Messages.Message("DS_JOB_Submitted".Translate(sel.LabelCap, job.wanted, job.steps.Count),
-                MessageTypeDefOf.NeutralEvent, historical: false);
-            Close();
+            int stepCount = (job.steps != null) ? job.steps.Count : 1;
+            Messages.Message("DS_JOB_Submitted".Translate(sel.LabelCap, job.wanted, stepCount),
+                MessageTypeDefOf.NeutralEvent, false);
+            Close(true);
+        }
+
+        private static void ApplyRootConfig(CraftPlan plan, int mode, int num, ThingDef allowedStuff, ThingStyleDef styleDef)
+        {
+            if (allowedStuff != null) plan.allowedStuff = allowedStuff;
+            if (styleDef != null) plan.styleDef = styleDef;
+
+            if (mode == 2)   // 无限
+            {
+                plan.SetForever();
+            }
+            else if (mode == 1)   // 次数：做满就停
+            {
+                plan.mode = CraftPlan.ModeCount;
+                plan.remaining = Mathf.Max(1, num);
+                plan.suspended = false;
+                plan.pauseWhenSatisfied = false;
+            }
+            else   // 维持（默认）：保持库里有 N 件，被用掉自动补做
+            {
+                plan.SetTarget(Mathf.Max(1, num));
+                plan.pauseWhenSatisfied = true;
+            }
         }
     }
 }

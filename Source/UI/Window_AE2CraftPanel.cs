@@ -35,6 +35,7 @@ namespace DigitalStorage.UI
         private const int F_All = 0, F_Running = 1, F_Waiting = 2, F_Blocked = 3, F_Suspended = 4, F_Done = 5;
 
         private CompBillAutomation comp;   // ★ 目标④：可为 null ⇒ 打开时自动挑一台代理（主按钮传 null）
+        private CompBillAutomation lastScannedComp;
         private int filter = F_All;
         private CraftPlan sel;
         private float scrollOrders, scrollCore;
@@ -66,9 +67,14 @@ namespace DigitalStorage.UI
             this.resizeable = false;
             this.doWindowBackground = false;
 
-            // ★ 打开面板时**扫一次**维持数量，保证一打开看到的就是准的。
+            // ★ 打开面板时立即刷新工作台扫描并扫一次维持数量，保证一打开看到的就是准的。
             //   之后 UI **不再触发扫描**（Draw 里只读缓存），刷新只发生在：
             //   产出时（BillCraftFunnel ⇒ comp.RecountNow）与调度侧 30 tick 兜底。
+            if (comp != null)
+            {
+                comp.TriggerImmediateRescan();
+                lastScannedComp = comp;
+            }
             RefreshTargetCountsOnce(comp);
         }
 
@@ -110,6 +116,11 @@ namespace DigitalStorage.UI
                     AE2Draw.TextIn(new Rect(r0.x + 6f, r0.y + 6f, r0.width - 12f, 20f), "DS_CA_NoProxyHint".Translate().ToString(), 1f, AE2Draw.TextCol, TextAnchor.MiddleLeft);
                     return;
                 }
+            }
+            if (comp != lastScannedComp)
+            {
+                comp.TriggerImmediateRescan();
+                lastScannedComp = comp;
             }
             Map map = comp.parent.Map;
 
@@ -429,7 +440,18 @@ if (i == 1) TreeGlyph(new Rect(b.x + 4f, b.y + 4f, 15f, 15f));   // ★ 15×15�
             }
             if (busy) return F_Running;
             if (blocked) return F_Blocked;
+            if (!(p.mode == CraftPlan.ModeTarget && !p.wantsWork) && !string.IsNullOrEmpty(CraftPVScheduler.GetBlockKey(p)))
+            {
+                return F_Blocked;
+            }
             return F_Waiting;
+        }
+
+        private static string SafeProductLabelCap(RecipeDef recipe)
+        {
+            if (recipe == null) return "?";
+            if (recipe.ProducedThingDef != null) return recipe.ProducedThingDef.LabelCap.ToString();
+            return recipe.LabelCap.ToString();
         }
 
         // =================================================================================
@@ -574,13 +596,13 @@ if (i == 1) TreeGlyph(new Rect(b.x + 4f, b.y + 4f, 15f, 15f));   // ★ 15×15�
                 const float ICON2 = 18f;
                 Rect ic = new Rect(row.x + 3f, row.y + (row.height - ICON2) * 0.5f, ICON2, ICON2);
                 AE2Draw.SlotBox(ic, false);
-                Widgets.DefIcon(ic.ContractedBy(1f), p.recipe.ProducedThingDef);
+                if (p.recipe.ProducedThingDef != null) Widgets.DefIcon(ic.ContractedBy(1f), p.recipe.ProducedThingDef);
 
                 Color tc = isSel ? AE2Draw.TextHi : AE2Draw.TextCol;
-                CraftPlan __p2 = plans[i];                 bool __sub2 = (__p2 != null && __p2.recipe != null && comp.IsSubordinateStep(__p2.recipe));
+                bool __sub2 = (p != null && p.recipe != null && comp.IsSubordinateStep(p.recipe));
                 if (__sub2) AE2Draw.TextIn(new Rect(row.x + 23f, row.y, 16f, row.height), "└", 1f, AE2Draw.TextDimCol, TextAnchor.MiddleLeft);
                 AE2Draw.TextIn(new Rect(row.x + (__sub2 ? 41f : 25f), row.y, row.width - (__sub2 ? 100f : 84f), row.height),
-                    p.recipe.ProducedThingDef.LabelCap.ToString(), 1f, tc, TextAnchor.MiddleLeft);
+                    SafeProductLabelCap(p.recipe), 1f, tc, TextAnchor.MiddleLeft);
                 // ★ 数量文字在左、进度条在右（原来两者 x 区间重叠 ⇒ 条压住数字）
                 AE2Draw.TextIn(new Rect(row.xMax - 108f, row.y, 46f, row.height), CountLabel(p), 1f,
                     isSel ? AE2Draw.TextHi : AE2Draw.TextDimCol, TextAnchor.MiddleRight);
@@ -620,23 +642,52 @@ if (i == 1) TreeGlyph(new Rect(b.x + 4f, b.y + 4f, 15f, 15f));   // ★ 15×15�
             return p.countedCount + "/" + p.targetCount;
         }
 
-        private static string StatusText(CraftPlan p)
+        private string StatusText(CraftPlan p)
         {
             if (p == null) return "";
             if (p.Done) return "DS_BA_PlanFinished".Translate().ToString();
             if (p.suspended) return "DS_BA_Suspended".Translate().ToString();
             if (p.mode == CraftPlan.ModeTarget && !p.wantsWork)
-                return "DS_CA_TargetPaused".Translate(p.countedCount, p.targetCount).ToString();
-            // ★ 目标④ 补齐（原版同款）：一条产线都没占上、维持模式又没达标 ⇒ 那句「范围内没有能做工的工作台」
-            if (p.lines.Count == 0 && p.mode == CraftPlan.ModeTarget && p.countedCount < p.targetCount)
-                return "DS_BA_NoBench".Translate().ToString();
-            for (int i = 0; i < p.lines.Count; i++)
             {
-                CraftLine line = p.lines[i];
-                if (line == null) continue;
-                if (line.HasWork) return "DS_CA_Working".Translate().ToString();
-                if (!string.IsNullOrEmpty(line.BlockKey)) return line.BlockKey.Translate().ToString();
+                if (p.countedCount < p.targetCount && p.pauseWhenSatisfied && p.paused)
+                {
+                    int resumeAt = p.ResumeAt;
+                    bool isChinese = LanguageDatabase.activeLanguage != null
+                        && LanguageDatabase.activeLanguage.folderName != null
+                        && LanguageDatabase.activeLanguage.folderName.IndexOf("Chinese", StringComparison.OrdinalIgnoreCase) >= 0;
+                    return isChinese
+                        ? string.Format("已达标暂停（{0}/{1}，降至 ≤{2} 恢复）", p.countedCount, p.targetCount, resumeAt)
+                        : string.Format("Paused ({0}/{1}; resumes at ≤{2})", p.countedCount, p.targetCount, resumeAt);
+                }
+                return "DS_CA_TargetPaused".Translate(p.countedCount, p.targetCount).ToString();
             }
+
+            if (p.lines != null && p.lines.Count > 0)
+            {
+                for (int i = 0; i < p.lines.Count; i++)
+                {
+                    CraftLine line = p.lines[i];
+                    if (line == null) continue;
+                    if (line.HasWork) return "DS_CA_Working".Translate().ToString();
+                    if (!string.IsNullOrEmpty(line.BlockKey)) return line.BlockKey.Translate().ToString();
+                }
+                return "DS_CA_Waiting".Translate().ToString();
+            }
+
+            // lines.Count == 0: under P/V, blocked plans do not hold idle benches; read exact diagnosis from scheduler state.
+            if (comp != null && p.recipe != null)
+            {
+                if (!comp.Powered) return "DS_BA_InspectOff".Translate().ToString();
+                if (!comp.Enabled) return "DS_BA_InspectDisabled".Translate().ToString();
+                if (comp.BenchTotalFor(p.recipe) <= 0) return "DS_BA_NoBench".Translate().ToString();
+                if (comp.UsableBenchCountFor(p.recipe) <= 0) return "DS_BA_BenchOff".Translate().ToString();
+                string pvBlockKey = CraftPVScheduler.GetBlockKey(p);
+                if (!string.IsNullOrEmpty(pvBlockKey)) return pvBlockKey.Translate().ToString();
+                return "等待空闲工作台（其他订单制作中）";
+            }
+
+            string fallbackBlock = CraftPVScheduler.GetBlockKey(p);
+            if (!string.IsNullOrEmpty(fallbackBlock)) return fallbackBlock.Translate().ToString();
             return "DS_CA_Waiting".Translate().ToString();
         }
 
@@ -659,6 +710,9 @@ if (i == 1) TreeGlyph(new Rect(b.x + 4f, b.y + 4f, 15f, 15f));   // ★ 15×15�
             }
 
             CraftPlan p = sel;
+            int prevMode = p.mode;
+            bool prevPauseWhenSatisfied = p.pauseWhenSatisfied;
+            int prevTargetCount = p.targetCount;
             // ★ 只读缓存，**绝不在这里扫描** —— 本方法是每帧重绘调用的，
             //   原来在这里调 RefreshTargetStateIfStale ⇒ 每一帧都遍历所有核心数一遍产物。
             //   刷新时机改为：窗口打开时一次（见 Window_AE2CraftPanel 构造函数）
@@ -682,9 +736,9 @@ if (i == 1) TreeGlyph(new Rect(b.x + 4f, b.y + 4f, 15f, 15f));   // ★ 15×15�
             AE2Draw.AE2Button(head, false, false);
             Rect hi = new Rect(head.x + 4f, head.y + 4f, 18f, 18f);
             AE2Draw.SlotBox(hi, false);
-            Widgets.DefIcon(hi.ContractedBy(1f), p.recipe.ProducedThingDef);
+            if (p.recipe.ProducedThingDef != null) Widgets.DefIcon(hi.ContractedBy(1f), p.recipe.ProducedThingDef);
             AE2Draw.TextIn(new Rect(head.x + 26f, head.y, head.width - 30f, head.height),
-                p.recipe.ProducedThingDef.LabelCap + "  " + CountLabel(p), 1f, AE2Draw.TextCol, TextAnchor.MiddleLeft);
+                SafeProductLabelCap(p.recipe) + "  " + CountLabel(p), 1f, AE2Draw.TextCol, TextAnchor.MiddleLeft);
             y += 30f;
 
             // ── 行1：技能要求 ──
@@ -707,7 +761,13 @@ if (i == 1) TreeGlyph(new Rect(b.x + 4f, b.y + 4f, 15f, 15f));   // ★ 15×15�
             // ── 行4：状态 ──
             int cls = Classify(p);
             string st = StatusText(p);
-            if (p.lines.Count == 0 && p.mode == CraftPlan.ModeTarget && p.countedCount < p.targetCount) cls = F_Blocked;
+            if (p.lines.Count == 0 && p.mode == CraftPlan.ModeTarget && p.countedCount < p.targetCount)
+            {
+                if (!p.suspended && p.wantsWork && !string.IsNullOrEmpty(CraftPVScheduler.GetBlockKey(p)))
+                {
+                    cls = F_Blocked;
+                }
+            }
             Color stCol = (cls == F_Done) ? AE2Draw.Accent
                 : ((cls == F_Suspended) ? AE2Draw.TextDimCol
                 : ((cls == F_Blocked) ? AE2Draw.Bad : ((cls == F_Running) ? AE2Draw.Accent : AE2Draw.TextCol)));
@@ -869,6 +929,17 @@ if (i == 1) TreeGlyph(new Rect(b.x + 4f, b.y + 4f, 15f, 15f));   // ★ 15×15�
                     }
                 }
                 x += bw + row3Gap;
+            }
+
+            if (sel == p && p.mode == CraftPlan.ModeTarget)
+            {
+                bool targetChanged = p.targetCount != prevTargetCount;
+                bool pauseFlagChanged = p.pauseWhenSatisfied != prevPauseWhenSatisfied;
+                bool switchedToTarget = prevMode != CraftPlan.ModeTarget;
+                if (targetChanged || pauseFlagChanged || switchedToTarget)
+                {
+                    comp.WakePlanAfterTargetChange(p, targetChanged || switchedToTarget);
+                }
             }
         }
 
@@ -1147,6 +1218,11 @@ if (i == 1) TreeGlyph(new Rect(b.x + 4f, b.y + 4f, 15f, 15f));   // ★ 15×15�
         /// <summary>★ 点标题切换制作代理：列出本图所有带制作自动化的代理建筑。</summary>
         private void OpenProxyMenu()
         {
+            if (comp != lastScannedComp)
+            {
+                comp.TriggerImmediateRescan();
+                lastScannedComp = comp;
+            }
             Map map = comp.parent.Map;
             List<FloatMenuOption> opts = new List<FloatMenuOption>();
             List<Building> all = map.listerBuildings.allBuildingsColonist;
