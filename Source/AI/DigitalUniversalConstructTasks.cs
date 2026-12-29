@@ -1170,6 +1170,62 @@ namespace DigitalStorage.AI
         }
     }
 
+    public sealed class DigitalTaskAdapter_Open : DigitalTaskAdapter
+    {
+        private static readonly string[] Homes = { "Construction", "BasicWorker" };
+
+        public override Type WorkGiverClass { get { return typeof(WorkGiver_Open); } }
+        public override string[] HomeWorkTypes { get { return Homes; } }
+        public override bool TrustWorkGiver { get { return false; } }
+
+        public override bool CanTarget(Pawn pawn, Thing t)
+        {
+            IOpenable openable = t as IOpenable;
+            return t != null
+                && !t.Destroyed
+                && t.Spawned
+                && t.Map != null
+                && openable != null
+                && openable.CanOpen
+                && t.Map.designationManager.DesignationOn(t, DesignationDefOf.Open) != null;
+        }
+
+        public override DigitalTask MakeTask(Thing t, CompDigitalWorker comp)
+        {
+            IOpenable openable = t as IOpenable;
+            if (openable == null || !openable.CanOpen)
+            {
+                return null;
+            }
+            float openWork = Math.Max(1f, openable.OpenTicks);
+            return new DigitalTask_DirectAction(
+                comp,
+                t,
+                t.Position,
+                false,
+                openWork,
+                "DesignatorOpen".Translate().ToString(),
+                (p, m) => !t.Destroyed && t.Spawned && openable.CanOpen
+                    && m.designationManager.DesignationOn(t, DesignationDefOf.Open) != null,
+                (p, m) =>
+                {
+                    Designation des = m.designationManager.DesignationOn(t, DesignationDefOf.Open);
+                    if (des != null)
+                    {
+                        des.Delete();
+                    }
+                    if (openable.CanOpen)
+                    {
+                        openable.Open();
+                        if (p != null && p.records != null)
+                        {
+                            p.records.Increment(RecordDefOf.ContainersOpened);
+                        }
+                    }
+                });
+        }
+    }
+
     /// <summary>
     /// 将所有通用多态建造适配器注册进 <see cref="DigitalTaskRegistry"/>（由其静态构造函数调用）。
     /// </summary>
@@ -1197,6 +1253,7 @@ namespace DigitalStorage.AI
             AddIfMissing(all, new DigitalTaskAdapter_PaintFloor());
             AddIfMissing(all, new DigitalTaskAdapter_RemovePaintBuilding());
             AddIfMissing(all, new DigitalTaskAdapter_RemovePaintFloor());
+            AddIfMissing(all, new DigitalTaskAdapter_Open());
         }
 
         private static void AddIfMissing(List<DigitalTaskAdapter> all, DigitalTaskAdapter adapter)

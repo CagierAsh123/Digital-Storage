@@ -390,7 +390,8 @@ namespace DigitalStorage.AI
                     if (typeof(WorkGiver_PaintBuilding).IsAssignableFrom(gc)
                         || typeof(WorkGiver_PaintFloor).IsAssignableFrom(gc)
                         || typeof(WorkGiver_RemovePaintBuilding).IsAssignableFrom(gc)
-                        || typeof(WorkGiver_RemovePaintFloor).IsAssignableFrom(gc))
+                        || typeof(WorkGiver_RemovePaintFloor).IsAssignableFrom(gc)
+                        || typeof(WorkGiver_Open).IsAssignableFrom(gc))
                     {
                         WorkGiver worker = wgDef.Worker;
                         if (worker != null && !found.Contains(worker))
@@ -417,6 +418,7 @@ namespace DigitalStorage.AI
         {
             List<WorkTypeDef> list = new List<WorkTypeDef>();
             bool artExplicitlyConfigured = false;
+            bool basicExplicitlyConfigured = false;
             if (configured != null)
             {
                 for (int i = 0; i < configured.Count; i++)
@@ -428,6 +430,10 @@ namespace DigitalStorage.AI
                         if (wt.defName == "Art")
                         {
                             artExplicitlyConfigured = true;
+                        }
+                        else if (wt.defName == "BasicWorker")
+                        {
+                            basicExplicitlyConfigured = true;
                         }
                     }
                 }
@@ -446,8 +452,9 @@ namespace DigitalStorage.AI
                     {
                         WorkTypeDef followedWt = follow[f];
                         if (followedWt == null) continue;
-                        // 涂装适配器已在 FindGivers(Construction) 中直连，禁止 ExpandFollowed 把 Art 污染进建造代理
+                        // 涂装与打开容器适配器已在 FindGivers(Construction) 中直连，禁止 ExpandFollowed 把 Art / BasicWorker 污染进建造代理
                         if (!artExplicitlyConfigured && followedWt.defName == "Art") continue;
+                        if (!basicExplicitlyConfigured && followedWt.defName == "BasicWorker") continue;
                         if (!list.Contains(followedWt)) list.Add(followedWt);
                     }
                 }
