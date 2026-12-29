@@ -829,6 +829,14 @@ namespace DigitalStorage.AI
                 {
                     continue;
                 }
+                // Skip satisfied Maintain-mode plans until their 30-tick recount window expires.
+                if (p.mode == CraftPlan.ModeTarget && !p.CanStartNewWork)
+                {
+                    if (p.countedTick > 0 && now - p.countedTick < 30)
+                    {
+                        continue;
+                    }
+                }
                 anyReady = true;
                 break;
             }
@@ -934,8 +942,9 @@ namespace DigitalStorage.AI
                     {
                         // All usable benches are genuinely busy crafting active work right now.
                         // Keep LastBlockKey cleared so UI shows "waiting for busy bench" instead of false error.
+                        // Back off for TransientBackoffTicks; VBench() immediately wakes this plan on the exact tick a bench finishes.
                         state.LastBlockKey = null;
-                        state.NextProbeTick = 0;
+                        state.NextProbeTick = now + TransientBackoffTicks;
                     }
                     continue;
                 }

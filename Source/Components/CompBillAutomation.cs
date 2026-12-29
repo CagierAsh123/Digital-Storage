@@ -95,6 +95,17 @@ namespace DigitalStorage.Components
 
         /// <summary>缓存的实际耗电（W）；每 tick 只与 <c>PowerOutput</c> 比一次。</summary>
         private float cachedWatts = -1f;
+        private bool powerTraderResolved;
+        private CompPowerTrader cachedPowerTrader;
+
+        // 配方菜单懒刷新缓存：避免后台每 60 tick 重建/排序全库配方表，只在 UI/合成树读取或工作台/研究变化时刷新。
+        private readonly HashSet<ThingDef> cachedMenuBenchDefs = new HashSet<ThingDef>();
+        private int lastMenuRecipeDbCount = -1;
+        private int lastMenuAllRecipesSum = -1;
+        private int lastMenuResearchVersion = -1;
+        private int lastMenuRebuildTick = -1;
+        private bool recipeMenuDirty = true;
+        private static readonly HashSet<Thing> tmpSeenBenches = new HashSet<Thing>();
 
         // 四个 gizmo 的图标（源文件是 SVG，见 Tools/svg2png/；见 GizmoTex 的说明）
         private Texture2D texToggle;
@@ -173,16 +184,24 @@ namespace DigitalStorage.Components
             lastClaimFails = claimFails;
         }
 
-        /// <summary>给"添加配方"窗口看的候选配方。</summary>
+        /// <summary>给"添加配方"窗口看的候选配方（按需懒刷新）。</summary>
         internal IList<RecipeDef> UnlockedRecipes
         {
-            get { return unlocked; }
+            get
+            {
+                EnsureRecipeMenuFresh(false);
+                return unlocked;
+            }
         }
 
-        /// <summary>给"添加配方"窗口看的<b>被研究锁着</b>的配方（灰显 + 写研究名）。</summary>
+        /// <summary>给"添加配方"窗口看的<b>被研究锁着</b>的配方（灰显 + 写研究名；按需懒刷新）。</summary>
         internal IList<RecipeDef> LockedRecipes
         {
-            get { return locked; }
+            get
+            {
+                EnsureRecipeMenuFresh(false);
+                return locked;
+            }
         }
 
         /// <summary>本次扫描到的台子（只读；Dev 诊断与"为什么这台没被认"用）。</summary>
@@ -260,11 +279,24 @@ namespace DigitalStorage.Components
         // 开关 / 电力 / 超频
         // ===================================================================
 
+        private CompPowerTrader PowerTraderCached
+        {
+            get
+            {
+                if (!powerTraderResolved)
+                {
+                    cachedPowerTrader = (parent != null) ? parent.TryGetComp<CompPowerTrader>() : null;
+                    powerTraderResolved = true;
+                }
+                return cachedPowerTrader;
+            }
+        }
+
         public bool Powered
         {
             get
             {
-                CompPowerTrader p = parent.TryGetComp<CompPowerTrader>();
+                CompPowerTrader p = PowerTraderCached;
                 return p == null || p.PowerOn;
             }
         }
@@ -415,39 +447,41 @@ namespace DigitalStorage.Components
         /// 通用配方兼容（新写）：把"玩家当前能做"的所有配方并入可做清单 ——
         /// 这样任何 mod 新增的配方（没有挂到任何工作台上）也能被制作代理接单。
         /// </summary>
-        private void MergePlayerCraftableRecipes()
+        /// <summary>按需刷新面板菜单配方列表（后台 tick 不执行，避免每 60 tick 全库扫描与字符串排序）。</summary>
+        private void EnsureRecipeMenuFresh(bool force)
         {
-            if (benchDefs == null || benchDefs.Count == 0 || unlocked == null)
+            int now = (Find.TickManager != null) ? Find.TickManager.TicksGame : 0;
+            int recipeDbCount = DefDatabase<RecipeDef>.DefCount;
+            int allRecipesSum = CraftUnlocks.AllRecipesFingerprint(benchDefs);
+            int researchVer = CraftUnlocks.ResearchVersion;
+
+            bool benchSetUnchanged = cachedMenuBenchDefs.Count == benchDefs.Count
+                && cachedMenuBenchDefs.SetEquals(benchDefs);
+
+            if (!force
+                && !recipeMenuDirty
+                && benchSetUnchanged
+                && lastMenuRecipeDbCount == recipeDbCount
+                && lastMenuAllRecipesSum == allRecipesSum
+                && lastMenuResearchVersion == researchVer
+                && lastMenuRebuildTick >= 0
+                && now - lastMenuRebuildTick < 120)
             {
                 return;
             }
-            try
+
+            CraftUnlocks.MenuRecipes(benchDefs, unlocked, locked);
+
+            cachedMenuBenchDefs.Clear();
+            foreach (ThingDef def in benchDefs)
             {
-                HashSet<RecipeDef> seen = new HashSet<RecipeDef>(unlocked);
-                List<RecipeDef> all = DefDatabase<RecipeDef>.AllDefsListForReading;
-                for (int i = 0; i < all.Count; i++)
-                {
-                    RecipeDef r = all[i];
-                    if (r == null || r.ProducedThingDef == null || seen.Contains(r)) continue;
-                    if (!r.AvailableNow || !CraftUnlocks.IsAutomationCandidate(r)) continue;
-                    List<ThingDef> users = r.recipeUsers;
-                    if (users == null || users.Count == 0) continue;
-                    for (int k = 0; k < users.Count; k++)
-                    {
-                        ThingDef u = users[k];
-                        if (u != null && benchDefs.Contains(u))
-                        {
-                            unlocked.Add(r);
-                            seen.Add(r);
-                            break;
-                        }
-                    }
-                }
+                cachedMenuBenchDefs.Add(def);
             }
-            catch (Exception ex)
-            {
-                Log.WarningOnce("[DigitalStorage] 并入全部可用配方时出错（已忽略）：" + ex.Message, 889912);
-            }
+            lastMenuRecipeDbCount = recipeDbCount;
+            lastMenuAllRecipesSum = allRecipesSum;
+            lastMenuResearchVersion = researchVer;
+            lastMenuRebuildTick = now;
+            recipeMenuDirty = false;
         }
 
         private void RescanBenches(Map map)
@@ -461,29 +495,39 @@ namespace DigitalStorage.Components
 
             int radius = ScanRadius;
             CellRect rect = CellRect.CenteredOn(parent.PositionHeld, radius);
-            HashSet<Thing> seen = new HashSet<Thing>();
-
-            List<Thing> all = (map.listerThings != null) ? map.listerThings.ThingsInGroup(ThingRequestGroup.PotentialBillGiver) : null;
-            if (all != null)
+            tmpSeenBenches.Clear();
+            try
             {
-                for (int i = 0; i < all.Count; i++)
+                List<Thing> all = (map.listerThings != null) ? map.listerThings.ThingsInGroup(ThingRequestGroup.PotentialBillGiver) : null;
+                if (all != null)
                 {
-                    ConsiderBenchForScan(all[i], rect, seen);
+                    for (int i = 0; i < all.Count; i++)
+                    {
+                        ConsiderBenchForScan(all[i], rect, tmpSeenBenches);
+                    }
+                }
+
+                // 同步扫描殖民地建筑，兜底动态注入配方或漏入 PotentialBillGiver 的 mod 工作台。
+                List<Building> colonistBuildings = (map.listerBuildings != null) ? map.listerBuildings.allBuildingsColonist : null;
+                if (colonistBuildings != null)
+                {
+                    for (int i = 0; i < colonistBuildings.Count; i++)
+                    {
+                        ConsiderBenchForScan(colonistBuildings[i], rect, tmpSeenBenches);
+                    }
                 }
             }
-
-            // 同步扫描殖民地建筑，兜底动态注入配方或漏入 PotentialBillGiver 的 mod 工作台。
-            List<Building> colonistBuildings = (map.listerBuildings != null) ? map.listerBuildings.allBuildingsColonist : null;
-            if (colonistBuildings != null)
+            finally
             {
-                for (int i = 0; i < colonistBuildings.Count; i++)
-                {
-                    ConsiderBenchForScan(colonistBuildings[i], rect, seen);
-                }
+                tmpSeenBenches.Clear();
             }
 
-            CraftUnlocks.MenuRecipes(benchDefs, unlocked, locked);
-            MergePlayerCraftableRecipes();   // ★ 通用兼容：并入所有玩家可做的配方
+            if (!recipeMenuDirty
+                && (cachedMenuBenchDefs.Count != benchDefs.Count || !cachedMenuBenchDefs.SetEquals(benchDefs)))
+            {
+                recipeMenuDirty = true;
+            }
+
             CraftPVScheduler.RegisterProxy(this);
             CraftPVScheduler.InvalidateScannedSet(this);
         }
@@ -507,6 +551,7 @@ namespace DigitalStorage.Components
             if (parent != null && parent.Spawned && !parent.Destroyed && parent.Map != null)
             {
                 RescanBenches(parent.Map);
+                EnsureRecipeMenuFresh(true);
                 RecalcWatts();
             }
         }
@@ -2050,7 +2095,7 @@ namespace DigitalStorage.Components
         private void ReassertPower()
         {
             if (cachedWatts < 0f) return;
-            CompPowerTrader p = parent.TryGetComp<CompPowerTrader>();
+            CompPowerTrader p = PowerTraderCached;
             if (p == null) return;
             float mult = DigitalStorage.Settings.DigitalStorageSettings.powerMultiplier;
             float want = -(cachedWatts * mult);

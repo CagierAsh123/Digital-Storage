@@ -134,6 +134,28 @@ namespace DigitalStorage.HarmonyPatches
         }
     }
 
+    [HarmonyPatch]
+    internal static class Patch_ResearchManager_InvalidateCraftMenuCache
+    {
+        private static IEnumerable<MethodBase> TargetMethods()
+        {
+            string[] names = new string[] { "FinishProject", "DebugSetAllProjectsFinished", "ResetAllProgress" };
+            for (int i = 0; i < names.Length; i++)
+            {
+                MethodInfo m = AccessTools.Method(typeof(ResearchManager), names[i]);
+                if (m != null)
+                {
+                    yield return m;
+                }
+            }
+        }
+
+        private static void Postfix()
+        {
+            CraftUnlocks.BumpResearchVersion();
+        }
+    }
+
     [HarmonyPatch(typeof(Game), nameof(Game.FinalizeInit))]
     internal static class Patch_CraftRuntime_ResetOnFinalizeInit
     {
@@ -141,6 +163,7 @@ namespace DigitalStorage.HarmonyPatches
         {
             CraftPVScheduler.ClearAll();
             CraftNotificationManager.Reset();
+            CraftUnlocks.BumpResearchVersion();
         }
     }
 }
