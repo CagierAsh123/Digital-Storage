@@ -452,6 +452,22 @@ namespace DigitalStorage.AI
         public override Type WorkGiverClass { get { return typeof(WorkGiver_BuildRoof); } }
         public override string[] HomeWorkTypes { get { return Homes; } }
 
+        public override IEnumerable<IntVec3> CandidateCells(Map map, Pawn pawn, WorkGiver_Scanner scanner)
+        {
+            if (map == null || map.areaManager == null || map.areaManager.BuildRoof == null || map.roofGrid == null)
+            {
+                yield break;
+            }
+            FogGrid fog = map.fogGrid;
+            foreach (IntVec3 cell in map.areaManager.BuildRoof.ActiveCells)
+            {
+                if (cell.InBounds(map) && !map.roofGrid.Roofed(cell) && (fog == null || !fog.IsFogged(cell)))
+                {
+                    yield return cell;
+                }
+            }
+        }
+
         public override DigitalTask MakeCellTask(IntVec3 cell, Map map, Pawn pawn, WorkGiver_Scanner scanner, CompDigitalWorker comp)
         {
             if (map == null || pawn == null || !cell.InBounds(map) || (map.fogGrid != null && map.fogGrid.IsFogged(cell)))
@@ -487,6 +503,22 @@ namespace DigitalStorage.AI
 
         public override Type WorkGiverClass { get { return typeof(WorkGiver_RemoveRoof); } }
         public override string[] HomeWorkTypes { get { return Homes; } }
+
+        public override IEnumerable<IntVec3> CandidateCells(Map map, Pawn pawn, WorkGiver_Scanner scanner)
+        {
+            if (map == null || map.areaManager == null || map.areaManager.NoRoof == null || map.roofGrid == null)
+            {
+                yield break;
+            }
+            FogGrid fog = map.fogGrid;
+            foreach (IntVec3 cell in map.areaManager.NoRoof.ActiveCells)
+            {
+                if (cell.InBounds(map) && map.roofGrid.Roofed(cell) && (fog == null || !fog.IsFogged(cell)))
+                {
+                    yield return cell;
+                }
+            }
+        }
 
         public override DigitalTask MakeCellTask(IntVec3 cell, Map map, Pawn pawn, WorkGiver_Scanner scanner, CompDigitalWorker comp)
         {

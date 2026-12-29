@@ -95,7 +95,7 @@ namespace DigitalStorage.Components
         private readonly Dictionary<WorkGiver, int> candidateSerial = new Dictionary<WorkGiver, int>();
 
         private const int CellCacheRefreshTicks = 120;
-        private const int MaxCellCandidates = 16000;
+        private const int MinCellCandidatesCap = 65536;
 
         /// <summary>一次扫描最多新增几件活（实测不卡，给大一点让并行舰队快速填满）。</summary>
         private const int AddsPerScan = 60;
@@ -316,9 +316,7 @@ namespace DigitalStorage.Components
             if (lastSchedulerSerial != scanSerial)
             {
                 lastSchedulerSerial = scanSerial;
-                thingCursors.Clear();
-                cellCursors.Clear();
-                hitInSerial.Clear();
+                // 保持 thingCursors / cellCursors 跨扫描轮次续扫，防止超 4000 项的候选集每次重回 0 而永久饿死后半段
             }
         }
 
@@ -484,6 +482,7 @@ namespace DigitalStorage.Components
 
             int startIdx;
             thingCursors.TryGetValue(giver, out startIdx);
+            if (startIdx < 0 || startIdx >= set.Count) startIdx = 0;
             int seen = 0;
             int i = startIdx;
             for (; i < set.Count; i++)
@@ -526,10 +525,18 @@ namespace DigitalStorage.Components
                 return true;
             }
 
-            thingCursors[giver] = i;
             if (i >= set.Count)
             {
-                OnGiverExhausted(giver, now);
+                thingCursors[giver] = 0;
+                if (startIdx == 0)
+                {
+                    OnGiverExhausted(giver, now);
+                }
+                hitInSerial.Remove(giver);
+            }
+            else
+            {
+                thingCursors[giver] = i;
             }
             return false;
         }
@@ -552,6 +559,7 @@ namespace DigitalStorage.Components
 
             int startIdx;
             cellCursors.TryGetValue(scanner, out startIdx);
+            if (startIdx < 0 || startIdx >= cells.Count) startIdx = 0;
             int seen = 0;
             int i = startIdx;
 
@@ -594,10 +602,18 @@ namespace DigitalStorage.Components
                 return true;
             }
 
-            cellCursors[scanner] = i;
             if (i >= cells.Count)
             {
-                OnGiverExhausted(scanner, now);
+                cellCursors[scanner] = 0;
+                if (startIdx == 0)
+                {
+                    OnGiverExhausted(scanner, now);
+                }
+                hitInSerial.Remove(scanner);
+            }
+            else
+            {
+                cellCursors[scanner] = i;
             }
             return false;
         }
@@ -627,13 +643,14 @@ namespace DigitalStorage.Components
             }
 
             entry.Cells.Clear();
+            int maxCells = Math.Max(MinCellCandidatesCap, map.cellIndices.NumGridCells);
             long t0 = Performance.DevDrawProfiler.Stamp();
             IEnumerable<IntVec3> set = adapter.CandidateCells(map, w, scanner);
             if (set != null)
             {
                 foreach (IntVec3 c in set)
                 {
-                    if (entry.Cells.Count >= MaxCellCandidates) break;
+                    if (entry.Cells.Count >= maxCells) break;
                     entry.Cells.Add(c);
                 }
             }
