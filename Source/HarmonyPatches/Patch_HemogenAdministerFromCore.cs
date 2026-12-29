@@ -61,26 +61,25 @@ namespace DigitalStorage.HarmonyPatches
         /// <summary>容器里找一包可用的血原质（本图优先，本图没有再看其它图核心）。</summary>
         internal static Thing FindPackInStorage(Pawn doctor)
         {
-            if (doctor.MapHeld == null) return null;
+            if (doctor == null || doctor.MapHeld == null || !UniversalStorageCore.CanPawnUseCore(doctor)) return null;
             return HaulSourceContents.FindBestIncludingRemote(
                 doctor.MapHeld, null,
                 t => t.def == ThingDefOf.HemogenPack
-                     && !t.IsForbidden(doctor)
-                     && doctor.CanReserve(t));
+                     && UniversalStorageCore.IsCoreItemReservableForPawn(t, doctor));
         }
     }
 
-    /// <summary>判定层：把「核心里有包」这一种情形补上（原版 <c>:57</c> 的缺口）。</summary>
+    /// <summary>判定层：把「核心里有包（含跨图核心）」这一种情形补上（原版 <c>:57</c> 的缺口）。</summary>
     [HarmonyPatch(typeof(Workgiver_AdministerHemogen), nameof(Workgiver_AdministerHemogen.HasJobOnThing))]
     static class Patch_HemogenAdminister_HasJobOnThing
     {
         static void Postfix(Pawn pawn, Thing t, bool forced, ref bool __result)
         {
             if (__result) return;
-            if (pawn?.MapHeld == null) return;
+            if (pawn?.MapHeld == null || !UniversalStorageCore.CanPawnUseCore(pawn)) return;
             if (!Patch_HemogenAdministerFromCore.GatesBeforePackSearchPass(pawn, t, forced)) return;
             if (Patch_HemogenAdministerFromCore.SpawnedPackReachable(pawn)) return;
-            if (HaulSourceContents.CountOf(pawn.MapHeld, ThingDefOf.HemogenPack) <= 0) return;
+            if (Patch_HemogenAdministerFromCore.FindPackInStorage(pawn) == null) return;
 
             __result = true;
         }
@@ -93,15 +92,15 @@ namespace DigitalStorage.HarmonyPatches
         static void Postfix(Pawn pawn, Thing t, bool forced, ref Job __result)
         {
             if (__result != null) return;
-            if (pawn?.MapHeld == null) return;
+            if (pawn?.MapHeld == null || !UniversalStorageCore.CanPawnUseCore(pawn)) return;
             if (!Patch_HemogenAdministerFromCore.GatesBeforePackSearchPass(pawn, t, forced)) return;
 
             // 已生成的包能走到这里（原版非 null）说明前面的 Postfix 不该插手；这里只处理容器。
             Thing pack = Patch_HemogenAdministerFromCore.FindPackInStorage(pawn);
             if (pack == null) return;
 
-            Thing taken = HaulSourceContents.ExtractToFeet(pack, 1, pawn);
-            if (taken == null) return;
+            Thing taken;
+            if (!UniversalStorageCore.TryExtractForPawn(pack, 1, pawn, out taken)) return;
 
             Job job = JobMaker.MakeJob(JobDefOf.FeedPatient, taken, t);
             job.count = 1;

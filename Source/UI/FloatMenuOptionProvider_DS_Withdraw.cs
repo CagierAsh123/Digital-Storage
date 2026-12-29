@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using DigitalStorage.AI;
 using DigitalStorage.Core;
@@ -27,28 +28,35 @@ namespace DigitalStorage.UI
 
         protected override FloatMenuOption GetSingleOption(FloatMenuContext context)
         {
-            Pawn pawn = context.FirstSelectedPawn;
-            if (pawn?.Map == null) return null;
+            Pawn pawn = context != null ? context.FirstSelectedPawn : null;
+            if (pawn == null || pawn.Map == null || !UniversalStorageCore.CanPawnUseCore(pawn)) return null;
+
+            Map map = pawn.Map;
+            IntVec3 clickedCell = context.ClickedCell;
+            if (!clickedCell.InBounds(map) || !pawn.CanReach(clickedCell, PathEndMode.ClosestTouch, Danger.Deadly)) return null;
 
             // 没有可用（已通电）核心就不出这个菜单项。跨图：别的图有也算。
             if (!CoreFinder.AnyUsableCoreGlobal(pawn)) return null;
 
-            Map map = pawn.Map;
             var availableByDef = new Dictionary<ThingDef, int>();
             var all = new List<Thing>();
             HaulSourceContents.GatherAllIncludingRemote(map, all);
             for (int i = 0; i < all.Count; i++)
             {
                 Thing t = all[i];
-                if (t?.def == null || t.def.category != ThingCategory.Item) continue;
+                if (t == null || t.def == null || t.def.category != ThingCategory.Item) continue;
+                if (!UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn)) continue;
+                int free = UniversalStorageCore.GetAvailableStackCount(t);
+                if (free <= 0) continue;
+
                 int cur;
                 availableByDef.TryGetValue(t.def, out cur);
-                availableByDef[t.def] = cur + t.stackCount;
+                availableByDef[t.def] = cur + free;
             }
             if (availableByDef.Count == 0) return null;
 
             var defs = new List<ThingDef>(availableByDef.Keys);
-            defs.Sort((a, b) => string.Compare(a.LabelCap, b.LabelCap, System.StringComparison.Ordinal));
+            defs.Sort((a, b) => string.Compare(a.LabelCap, b.LabelCap, StringComparison.Ordinal));
 
             return new FloatMenuOption("DS_WithdrawToSpot".Translate(), () =>
             {
@@ -57,23 +65,33 @@ namespace DigitalStorage.UI
                 {
                     ThingDef def = defs[i];
                     int total = availableByDef[def];
+                    int maxCarry = pawn.carryTracker != null ? pawn.carryTracker.AvailableStackSpace(def) : 0;
                     string label = "DS_WithdrawItemLabel".Translate(def.LabelCap, total);
+                    if (maxCarry <= 0)
+                    {
+                        subOptions.Add(new FloatMenuOption(label + " (" + "CannotCarry".Translate() + ")", null));
+                        continue;
+                    }
                     subOptions.Add(new FloatMenuOption(label, () =>
                     {
-                        int maxCarry = pawn.carryTracker?.AvailableStackSpace(def) ?? 0;
                         Find.WindowStack.Add(new Dialog_WithdrawAmount(def.LabelCap, total, maxCarry, amount =>
                         {
-                            // 取同 def 里最大的一堆（job 只认一件 Thing；凑不齐由后续 job 接力）
-                            // 跨图：别的图核心里也算（本图优先）
-                            Thing src = HaulSourceContents.FindBestIncludingRemote(map, t => t.stackCount, t => t.def == def);
+                            Thing src = HaulSourceContents.FindBestIncludingRemote(
+                                map,
+                                t => UniversalStorageCore.GetAvailableStackCount(t),
+                                t => t.def == def && UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn));
                             if (src == null) return;
 
+                            int clampedAmount = Math.Min(amount, UniversalStorageCore.GetAvailableStackCount(src));
+                            if (clampedAmount <= 0) return;
+
                             var job = JobMaker.MakeJob(
-                                DigitalStorage_JobDefOf.DigitalStorage_WithdrawToSpot, context.ClickedCell);
+                                DigitalStorage_JobDefOf.DigitalStorage_WithdrawToSpot, clickedCell);
                             job.SetTarget(TargetIndex.B, src);
-                            job.SetTarget(TargetIndex.C, src.ParentHolder as Thing);
-                            job.count = amount;
-                            pawn.jobs.TryTakeOrderedJob(job, JobTag.MiscWork);
+                            Thing holder = src.ParentHolder as Thing;
+                            if (holder != null) job.SetTarget(TargetIndex.C, holder);
+                            job.count = clampedAmount;
+                            pawn.jobs.TryTakeOrderedJob(job, JobTag.Misc);
                         }));
                     }));
                 }

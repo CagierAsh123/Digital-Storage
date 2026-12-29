@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using DigitalStorage.Components;
+using DigitalStorage.Core;
 using HarmonyLib;
 using RimWorld;
 using Verse;
@@ -164,7 +165,7 @@ namespace DigitalStorage.HarmonyPatches
             for (int i = 0; i < sources.Count; i++)
             {
                 Building_StorageCore core = sources[i] as Building_StorageCore;
-                if (core == null || !core.IsUsableNow || !core.HaulSourceEnabled) continue;
+                if (core == null || !UniversalStorageCore.IsCoreOwnedByPlayer(core) || !core.IsUsableNow || !core.HaulSourceEnabled) continue;
 
                 ThingOwner held = core.GetDirectlyHeldThings();
                 if (held == null) continue;
@@ -185,7 +186,7 @@ namespace DigitalStorage.HarmonyPatches
             for (int i = 0; i < sources.Count; i++)
             {
                 Building_StorageCore core = sources[i] as Building_StorageCore;
-                if (core == null || !core.IsUsableNow || !core.HaulSourceEnabled) continue;
+                if (core == null || !UniversalStorageCore.IsCoreOwnedByPlayer(core) || !core.IsUsableNow || !core.HaulSourceEnabled) continue;
                 ThingOwner held = core.GetDirectlyHeldThings();
                 if (held == null) continue;
                 for (int j = 0; j < held.Count; j++)

@@ -134,7 +134,7 @@ namespace DigitalStorage.HarmonyPatches
 
         private static bool PrefixInner(Designator_Build __instance)
         {
-            if (Patch_DesignatorBuild_ProcessInput_Transpiler.Applied) return true;
+            if (Patch_DesignatorBuild_ProcessInput_Transpiler.Applied && !HasRemoteOnlyStuff(__instance)) return true;
 
             var thingDef = __instance.PlacingDef as ThingDef;
             if (thingDef == null || !thingDef.MadeFromStuff) return true;
@@ -197,6 +197,63 @@ namespace DigitalStorage.HarmonyPatches
                     result.Add(d);
             }
             tmpStuffThings.Clear();
+        }
+
+        /// <summary>
+        /// 仅在跨图己方核心中存在本地地图 resourceCounter 尚未登记的可用建材时，
+        /// 允许兜底菜单接管（原版 ProcessInput 循环只遍历本地 map.resourceCounter.AllCountedAmounts）。
+        /// </summary>
+        private static bool HasRemoteOnlyStuff(Designator_Build designator)
+        {
+            ThingDef placingDef = designator != null ? designator.PlacingDef as ThingDef : null;
+            if (placingDef == null || !placingDef.MadeFromStuff) return false;
+
+            Map localMap = designator.Map;
+            if (localMap == null) return false;
+
+            List<Map> maps = Find.Maps;
+            if (maps == null || maps.Count <= 1) return false;
+
+            for (int m = 0; m < maps.Count; m++)
+            {
+                Map otherMap = maps[m];
+                if (otherMap == null || otherMap == localMap) continue;
+
+                List<IHaulSource> sources = otherMap.haulDestinationManager != null
+                    ? otherMap.haulDestinationManager.AllHaulSourcesListForReading
+                    : null;
+                if (sources == null) continue;
+
+                for (int i = 0; i < sources.Count; i++)
+                {
+                    Building_StorageCore core = sources[i] as Building_StorageCore;
+                    if (core == null
+                        || !UniversalStorageCore.IsCoreOwnedByPlayer(core)
+                        || !core.IsUsableNow
+                        || !core.HaulSourceEnabled)
+                    {
+                        continue;
+                    }
+                    ThingOwner held = core.GetDirectlyHeldThings();
+                    if (held == null) continue;
+
+                    for (int j = 0; j < held.Count; j++)
+                    {
+                        Thing t = held[j];
+                        ThingDef stuffDef = t != null ? t.def : null;
+                        if (stuffDef == null || t.Destroyed || t.stackCount <= 0
+                            || !stuffDef.IsStuff || !stuffDef.stuffProps.CanMake(placingDef))
+                        {
+                            continue;
+                        }
+                        if (!localMap.resourceCounter.AllCountedAmounts.ContainsKey(stuffDef))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
         }
     }
 

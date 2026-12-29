@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using HarmonyLib;
 using RimWorld;
 using UnityEngine;
 using Verse;
@@ -191,8 +192,40 @@ namespace DigitalStorage.Settings
             }
         }
 
+        private struct ProgressState
+        {
+            public bool HasBase;
+            public bool BaseFinished;
+            public float BaseRatio;
+            public bool HasKnowledge;
+            public bool KnowledgeFinished;
+            public float KnowledgeRatio;
+        }
+
+        internal static readonly AccessTools.FieldRef<ResearchManager, Dictionary<ResearchProjectDef, float>> RM_Progress =
+            AccessTools.FieldRefAccess<ResearchManager, Dictionary<ResearchProjectDef, float>>("progress");
+
+        internal static readonly AccessTools.FieldRef<ResearchManager, Dictionary<ResearchProjectDef, float>> RM_AnomalyKnowledge =
+            AccessTools.FieldRefAccess<ResearchManager, Dictionary<ResearchProjectDef, float>>("anomalyKnowledge");
+
+        internal static bool TryGetResearchBaseline(ResearchProjectDef proj, out float baseCost, out float knowledgeCost)
+        {
+            baseCost = 0f;
+            knowledgeCost = 0f;
+            ResearchSnapshot snap;
+            if (proj == null || !researchSnapshots.TryGetValue(proj, out snap) || snap == null)
+            {
+                return false;
+            }
+            baseCost = snap.baseCost;
+            knowledgeCost = snap.knowledgeCost;
+            return true;
+        }
+
         private static void ApplyResearch(float mult)
         {
+            Dictionary<ResearchProjectDef, ProgressState> snapshot = CaptureResearchProgress();
+
             foreach (KeyValuePair<ResearchProjectDef, ResearchSnapshot> kv in researchSnapshots)
             {
                 ResearchProjectDef def = kv.Key;
@@ -200,6 +233,104 @@ namespace DigitalStorage.Settings
                 if (kv.Value.baseCost > 0f) def.baseCost = ScaledFloat(kv.Value.baseCost, mult);
                 if (kv.Value.knowledgeCost > 0f) def.knowledgeCost = ScaledFloat(kv.Value.knowledgeCost, mult);
             }
+
+            SyncResearchProgressAfterMultiplier(snapshot);
+        }
+
+        private static Dictionary<ResearchProjectDef, ProgressState> CaptureResearchProgress()
+        {
+            if (Current.ProgramState != ProgramState.Playing) return null;
+            ResearchManager rm = Find.ResearchManager;
+            if (rm == null) return null;
+
+            Dictionary<ResearchProjectDef, float> progress = RM_Progress(rm);
+            Dictionary<ResearchProjectDef, float> knowledge = RM_AnomalyKnowledge(rm);
+            if (progress == null && knowledge == null) return null;
+
+            Dictionary<ResearchProjectDef, ProgressState> snapshot = new Dictionary<ResearchProjectDef, ProgressState>();
+            List<ResearchProjectDef> allDefs = DefDatabase<ResearchProjectDef>.AllDefsListForReading;
+            for (int i = 0; i < allDefs.Count; i++)
+            {
+                ResearchProjectDef proj = allDefs[i];
+                if (proj == null) continue;
+
+                ProgressState st = default(ProgressState);
+                bool record = false;
+
+                float curBase;
+                if (proj.baseCost > 0f && progress != null && progress.TryGetValue(proj, out curBase) && curBase > 0f)
+                {
+                    st.HasBase = true;
+                    st.BaseFinished = curBase >= proj.baseCost;
+                    st.BaseRatio = st.BaseFinished ? 1f : Mathf.Clamp01(curBase / proj.baseCost);
+                    record = true;
+                }
+                float curKnow;
+                if (ModsConfig.AnomalyActive && proj.knowledgeCost > 0f && knowledge != null
+                    && knowledge.TryGetValue(proj, out curKnow) && curKnow > 0f)
+                {
+                    st.HasKnowledge = true;
+                    st.KnowledgeFinished = curKnow >= proj.knowledgeCost;
+                    st.KnowledgeRatio = st.KnowledgeFinished ? 1f : Mathf.Clamp01(curKnow / proj.knowledgeCost);
+                    record = true;
+                }
+
+                if (record) snapshot[proj] = st;
+            }
+            return snapshot.Count > 0 ? snapshot : null;
+        }
+
+        private static void SyncResearchProgressAfterMultiplier(Dictionary<ResearchProjectDef, ProgressState> snapshot)
+        {
+            if (snapshot == null || snapshot.Count == 0 || Current.ProgramState != ProgramState.Playing) return;
+            ResearchManager rm = Find.ResearchManager;
+            if (rm == null) return;
+
+            Dictionary<ResearchProjectDef, float> progress = RM_Progress(rm);
+            Dictionary<ResearchProjectDef, float> knowledge = RM_AnomalyKnowledge(rm);
+            bool anyFinishedUpdated = false;
+
+            foreach (KeyValuePair<ResearchProjectDef, ProgressState> kv in snapshot)
+            {
+                ResearchProjectDef proj = kv.Key;
+                ProgressState st = kv.Value;
+                float baselineBase;
+                float baselineKnow;
+                TryGetResearchBaseline(proj, out baselineBase, out baselineKnow);
+
+                if (st.HasBase && proj.baseCost > 0f && progress != null)
+                {
+                    if (st.BaseFinished)
+                    {
+                        progress[proj] = Mathf.Max(proj.baseCost, baselineBase);
+                        anyFinishedUpdated = true;
+                    }
+                    else
+                    {
+                        float scaled = proj.baseCost * st.BaseRatio;
+                        // 绝不绕过 FinishProject 静默跨越完成阈值
+                        float maxPartial = Mathf.Max(0f, proj.baseCost - 0.001f);
+                        progress[proj] = Mathf.Min(scaled, maxPartial);
+                    }
+                }
+
+                if (st.HasKnowledge && ModsConfig.AnomalyActive && proj.knowledgeCost > 0f && knowledge != null)
+                {
+                    if (st.KnowledgeFinished)
+                    {
+                        knowledge[proj] = Mathf.Max(proj.knowledgeCost, baselineKnow);
+                        anyFinishedUpdated = true;
+                    }
+                    else
+                    {
+                        float scaled = proj.knowledgeCost * st.KnowledgeRatio;
+                        float maxPartial = Mathf.Max(0f, proj.knowledgeCost - 0.001f);
+                        knowledge[proj] = Mathf.Min(scaled, maxPartial);
+                    }
+                }
+            }
+
+            if (anyFinishedUpdated) rm.ReapplyAllMods();
         }
 
         /// <summary>最少 1 件：0 耗材的蓝图/研究进度在哪个分支都不好看。</summary>

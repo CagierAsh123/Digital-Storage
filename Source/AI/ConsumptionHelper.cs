@@ -35,32 +35,18 @@ namespace DigitalStorage.AI
         {
             if (pawn?.Map == null) { LastFailReason = "pawn/map null"; return null; }
             if (filter == null) { LastFailReason = "filter null"; return null; }
+            if (!UniversalStorageCore.CanPawnUseCore(pawn)) { LastFailReason = "faction gate"; return null; }
 
             // 8.1 bugfix: 机械体不消费任何 ingestible（无食物/药物/娱乐需求），
             // 统一排除 —— 所有消费 patch 都走这个入口，防止机械体从核心吃食物。
             if (pawn.RaceProps.IsMechanoid) { LastFailReason = "mechanoid"; return null; }
 
-            // 【4.0 产品决策 · 砍芯片】这里原先有一道门：
-            //   if (!HasTerminalImplant(pawn) && Settings.requireChipForCoreAccess) return null;
-            // 用户拍板「核心一放就是完全体，全部无损直接隔空获取，不需要任何额外 hediff / 建筑」，
-            // 所以那道门已删 —— 它正是「重进存档后既不吃饭也不吃药」的根因，实测日志：
-            //   [DS] GetFood: null (no chip and requireChipForCoreAccess=on)
-            // 芯片实体（Hediff_TerminalImplant / DigitalStorage_TerminalChip）与
-            // Settings.requireChipForCoreAccess 也已一并删除。
-
-            // 社区反馈「食物方案禁止吃虫胶也没用」：原版 JobGiver_GetFood →
-            // FoodUtility.TryFindBestFoodSourceFor 会对每个候选调 FoodUtility.WillEat
-            // （FoodIsSuitable + FoodPolicy.Allows + 泰特托 + 圣兽肉 + 头衔），
-            // 本 mod 直连容器绕过了这一层，这里补上同一套 gate。
             bool allowDrug = !pawn.IsTeetotaler();
             Map map = pawn.Map;
-            ReservationManager resMgr = map.reservationManager;
             int seen = 0, rejectedByFilter = 0, rejectedByGate = 0, rejectedByReserved = 0;
 
             Thing best = HaulSourceContents.FindBestIncludingRemote(
                 map,
-                // A2：食物用"带 WillEat 的同口径评分"，药物仍按 def 评分
-                //（药物是否适合由下面的 DrugIsSuitable 判，不走 WillEat —— 药不是"吃"）。
                 t => t.def.IsNutritionGivingIngestible
                     ? FoodScoring.Score(pawn, t, pawn)
                     : FoodScoring.Score(pawn, t.def),
@@ -73,17 +59,27 @@ namespace DigitalStorage.AI
 
                     if (def.IsNutritionGivingIngestible)
                     {
-                        if (!pawn.WillEat(t, pawn, careIfNotAcceptableForTitle: true)) { rejectedByGate++; return false; }
+                        if (!FoodUtility.WillEat(pawn, t, pawn, careIfNotAcceptableForTitle: true, allowVenerated: false))
+                        {
+                            rejectedByGate++;
+                            return false;
+                        }
                     }
                     else if (def.IsDrug)
                     {
-                        // 成瘾品 / 娱乐性药物：不贪食者与变体限制（对齐原版 JobGiver_GetFood 的 allowDrug）
-                        if (!allowDrug) { rejectedByGate++; return false; }
-                        if (!pawn.DrugIsSuitable(def)) { rejectedByGate++; return false; }
+                        if (!allowDrug || !FoodUtility.DrugIsSuitable(pawn, def))
+                        {
+                            rejectedByGate++;
+                            return false;
+                        }
                     }
 
-                    // 已被别人预订的不要选（原版 GenClosest 也会做这个检查）
-                    if (resMgr != null && resMgr.IsReserved(t)) { rejectedByReserved++; return false; }
+                    // 跨图预约安全检查 + 制作代理认领余量检查
+                    if (!UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn))
+                    {
+                        rejectedByReserved++;
+                        return false;
+                    }
                     return true;
                 });
 
@@ -94,7 +90,8 @@ namespace DigitalStorage.AI
                 return null;
             }
 
-            int take = GetIngestAmount(pawn, best.def, best.stackCount);
+            int free = UniversalStorageCore.GetAvailableStackCount(best);
+            int take = GetIngestAmount(pawn, best.def, free);
             if (take <= 0) { LastFailReason = "GetIngestAmount<=0 for " + best.def.defName; return null; }
 
             LastFailReason = "ok: " + best.def.defName + " x" + take;

@@ -1,3 +1,4 @@
+using System;
 using DigitalStorage.Core;
 using HarmonyLib;
 using RimWorld;
@@ -37,22 +38,25 @@ namespace DigitalStorage.HarmonyPatches
         {
             if (__result.Thing != null) return;      // 地图上已有食物 ⇒ 原版结果照用
             if (pawn?.Map == null || pod == null) return;
-            if (!ConsumePatchUtil.PawnMayUseCore(pawn)) return;
+            if (!UniversalStorageCore.CanPawnUseCore(pawn)) return;
 
             float need = pod.RequiredNutritionRemaining;
             if (need <= 0f) return;
 
             Thing best = HaulSourceContents.FindBestIncludingRemote(pawn.Map, null, t =>
-                !t.IsForbidden(pawn)
+                t.def != null
                 && t.def.IsNutritionGivingIngestible
                 && NutritionOf(t) > 0f
-                && pod.CanAcceptNutrition(t)          // 原版 :83，尊重舱的营养筛选
-                && pawn.CanReserve(t));               // 原版 :79
+                && pod.CanAcceptNutrition(t)
+                && UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn));
 
             if (best == null) return;
 
             float per = NutritionOf(best);
-            int count = Mathf.Clamp(Mathf.CeilToInt(need / per), 1, best.stackCount);
+            int free = UniversalStorageCore.GetAvailableStackCount(best);
+            if (free <= 0) return;
+
+            int count = Mathf.Clamp(Mathf.CeilToInt(need / per), 1, Math.Max(1, free));
             __result = new ThingCount(best, count);
 
             if (DigitalStorage.Settings.DigitalStorageSettings.enableDebugLog && ConsumePatchUtil.ShouldLog("BiosculpterFromCore"))

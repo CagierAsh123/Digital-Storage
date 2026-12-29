@@ -53,32 +53,39 @@ namespace DigitalStorage.AI
         /// </summary>
         public override bool TryMakePreToilReservations(bool errorOnFailed)
         {
-            // 【B6 / 审计 2026-10-17】现场规划必须在这里做，不能等 Notify_Starting。
-            //
-            // Pawn_JobTracker.StartJob 的顺序是 `:336 TryMakePreToilReservations` → `:368 Notify_Starting`，
-            // 也就是说：规划如果留在 Notify_Starting，那么这一趟**预订时** job.targetB/C 还是空的、
-            // job.count 还是 0 ⇒ 源料堆一件都没订上（`reserveCount` 落到 -1、`src == null` 直接跳过），
-            // 同一堆料可以被两个小人在同一帧各订一份，第二个到现场才发现被掏空。
-            // 规划提前后，下面按真实数量订源堆，多个小人仍然各订同一大堆的一部分（累加语义）。
+            if (job == null || pawn == null) return false;
+
             EnsurePlanned();
 
-            // 按**本次要取的数量**订，而不是整堆：ReservationManager 会把同目标上别人已订的
-            // stackCount 累加后比较 ⇒ 多个 pawn 能各订同一大堆的一部分，工地吞吐不会退化成串行。
             int reserveCount = job.count > 0 ? job.count : -1;
 
             Thing dest = job.GetTarget(TargetIndex.A).Thing;
-            if (dest != null && !dest.Destroyed) pawn.Reserve(dest, job, 1, -1, null, false);
+            if (dest != null)
+            {
+                if (dest.Destroyed || !pawn.Reserve(dest, job, 1, -1, null, errorOnFailed))
+                {
+                    return false;
+                }
+            }
 
-            // 【跨图】别的图核心里的东西，原版 ReservationManager.CanReserve 的地图门
-            // （`target.Thing.MapHeld != map`）一定拒 —— 那边由 owner.Contains 兜底，不预订。
             Thing src = SourceThing;
-            if (src != null && !src.Destroyed && src.MapHeld == pawn.Map)
-                pawn.Reserve(src, job, 1, reserveCount, null, false);
+            if (src == null || src.Destroyed) return false;
 
-            // 【4.1 / 用户 2026-10-23 报的"多人同建一个框，材料超发最后凭空消失"】
-            // 登记"我这趟在途多少"到原版 EnrouteManager —— 见 RegisterEnroute 的注释。
+            if (src.MapHeld == pawn.Map)
+            {
+                if (!pawn.Reserve(src, job, 1, reserveCount, null, errorOnFailed))
+                {
+                    return false;
+                }
+            }
+            else if (src.MapHeld != null
+                && src.MapHeld.reservationManager != null
+                && src.MapHeld.reservationManager.IsReservedByAnyoneOf(src, Faction.OfPlayer))
+            {
+                return false;
+            }
+
             RegisterEnroute();
-
             return true;
         }
 
@@ -292,24 +299,10 @@ namespace DigitalStorage.AI
         /// </summary>
         private Toil RemoveExistingFloor()
         {
+            // 原版 Frame.CompleteConstruction 会在完工时安全替换地形；送料阶段提前拆地板若遇任务中断会白白损毁旧地板/地基
             var toil = ToilMaker.MakeToil("DS_RemoveExistingFloor");
             toil.defaultCompleteMode = ToilCompleteMode.Instant;
-            toil.initAction = () =>
-            {
-                try
-                {
-                    Thing dest = job.GetTarget(TargetIndex.A).Thing;
-                    var constructible = dest as IConstructible;
-                    if (constructible == null) return;
-
-                    if (!DSConstructionDelivery.RemoveExistingFloorFirstIfNeeded(constructible, pawn.Map)) return;
-                    if (dest.Destroyed || !dest.Spawned) EndJobWith(JobCondition.Incompletable);
-                }
-                catch (Exception e)
-                {
-                    Log.ErrorOnce("[DigitalStorage] 地形蓝图旧地板清理失败（本格退回原版行为）：" + e, 0x5D52F);
-                }
-            };
+            toil.initAction = () => { };
             return toil;
         }
 
@@ -477,7 +470,16 @@ namespace DigitalStorage.AI
                             Thing taken = actor.carryTracker.innerContainer.Take(carried, give);
                             if (taken != null && container.TryAdd(taken, true))
                             {
-                                // B2: 不设 forbidden。蓝图 reservation 已保护材料；建造失败时原版退回材料不会带 forbidden。
+                                // 部分投料后手上若残留余料，当场落到脚下并打防吸回戳，避免残留占用搬运手
+                                Thing leftover = actor.carryTracker.CarriedThing;
+                                if (leftover != null && !leftover.Destroyed && actor.Spawned && actor.Map != null)
+                                {
+                                    if (actor.carryTracker.TryDropCarriedThing(actor.Position, ThingPlaceMode.Near, out Thing droppedRem)
+                                        && droppedRem != null && !droppedRem.Destroyed)
+                                    {
+                                        CompAutoIngest.MarkWithdrawn(droppedRem);
+                                    }
+                                }
                                 return;
                             }
                             if (taken != null)
@@ -550,8 +552,7 @@ namespace DigitalStorage.AI
         public static bool CanReserveFor(Thing t, Pawn pawn, int count)
         {
             if (t == null || pawn == null) return false;
-            if (t.MapHeld != pawn.Map) return true;
-            return pawn.CanReserve(t, 1, count > 0 ? count : -1);
+            return UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn, 1, count > 0 ? count : -1);
         }
 
         /// <summary>返回「要取的那件东西 + 取多少」。凑不出材料返回 null。</summary>
@@ -609,11 +610,15 @@ namespace DigitalStorage.AI
                 // 按数量订而不是整堆：`ReservationManager.CanReserve` 会把同目标上别人已订的
                 //   `stackCount` 累加后与堆总量比较 ⇒ **多个 pawn 可以各订同一大堆的一部分**，
                 //   工地吞吐不会退化成"一次只能一个 pawn 干活"。
-                Thing best = HaulSourceContents.FindBestIncludingRemote(map, t => t.stackCount,
-                    t => t.def == def && CanReserveFor(t, pawn, Math.Min(remaining, t.stackCount)));
+                Thing best = HaulSourceContents.FindBestIncludingRemote(map,
+                    t => UniversalStorageCore.GetAvailableStackCount(t),
+                    t => t.def == def && CanReserveFor(t, pawn, Math.Min(remaining, UniversalStorageCore.GetAvailableStackCount(t))));
                 if (best == null) continue;
 
-                return (best, Math.Min(remaining, best.stackCount));
+                int avail = UniversalStorageCore.GetAvailableStackCount(best);
+                if (avail <= 0) continue;
+
+                return (best, Math.Min(remaining, avail));
             }
             return null;
         }

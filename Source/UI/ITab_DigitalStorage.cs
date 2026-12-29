@@ -98,6 +98,7 @@ namespace DigitalStorage.UI
         }
 
         private readonly List<Row> rows = new List<Row>();
+        private Building_StorageCore cachedCore;
         private int cachedTick = -1;
         private int cachedCount = -1;
 
@@ -111,6 +112,11 @@ namespace DigitalStorage.UI
 
         private void RebuildRowsIfNeeded(Building_StorageCore core, bool force = false)
         {
+            if (!ReferenceEquals(cachedCore, core))
+            {
+                cachedCore = core;
+                force = true;
+            }
             int tick = Find.TickManager.TicksGame;
             int count = core.innerContainer.Count;
             if (!force && tick == cachedTick && count == cachedCount) return;

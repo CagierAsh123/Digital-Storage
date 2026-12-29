@@ -1,8 +1,12 @@
+using System;
+using System.Reflection;
 using DigitalStorage.Compatibility;
 using DigitalStorage.Components;
+using DigitalStorage.Core;
 using HarmonyLib;
 using RimWorld;
 using Verse;
+using Verse.AI;
 
 namespace DigitalStorage.HarmonyPatches
 {
@@ -77,6 +81,101 @@ namespace DigitalStorage.HarmonyPatches
                 slot = null;
             }
             return false;
+        }
+    }
+
+    /// <summary>
+    /// 在原版生产清单选择「搬运至 [存储核心]」（SpecificStockpile → CoreSlotGroupAdapter）时，
+    /// 因替身无格子导致 TryFindBestBetterStoreCellForIn 失败而落地；此处在 FinishRecipeAndStartStoringProduct
+    /// 期间直塞进玩家指定的存储核心。
+    /// </summary>
+    [HarmonyPatch(typeof(Toils_Recipe), nameof(Toils_Recipe.FinishRecipeAndStartStoringProduct))]
+    internal static class Patch_ToilsRecipe_SpecificCoreStore
+    {
+        [ThreadStatic]
+        internal static Building_StorageCore ActiveTargetCore;
+
+        private static void Postfix(Toil __result)
+        {
+            if (__result == null || __result.initAction == null) return;
+
+            Action origInit = __result.initAction;
+            __result.initAction = () =>
+            {
+                Building_StorageCore targetCore = null;
+                try
+                {
+                    Bill bill = __result.actor != null && __result.actor.jobs != null && __result.actor.jobs.curJob != null
+                        ? __result.actor.jobs.curJob.bill
+                        : null;
+                    if (bill != null && bill.GetStoreMode() == BillStoreModeDefOf.SpecificStockpile)
+                    {
+                        SlotGroup sg = bill.GetSlotGroup() as SlotGroup;
+                        CoreSlotGroupAdapter adapter = sg != null ? sg.parent as CoreSlotGroupAdapter : null;
+                        if (adapter != null) targetCore = adapter.Core;
+                    }
+                }
+                catch
+                {
+                    targetCore = null;
+                }
+
+                Building_StorageCore prev = ActiveTargetCore;
+                ActiveTargetCore = targetCore;
+                try
+                {
+                    origInit();
+                }
+                finally
+                {
+                    ActiveTargetCore = prev;
+                }
+            };
+        }
+    }
+
+    [HarmonyPatch]
+    [HarmonyPriority(Priority.High)]
+    internal static class Patch_GenPlace_SpecificCoreBillRedirect
+    {
+        private static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(typeof(GenPlace), nameof(GenPlace.TryPlaceThing), new[]
+            {
+                typeof(Thing),
+                typeof(IntVec3),
+                typeof(Map),
+                typeof(ThingPlaceMode),
+                typeof(Thing).MakeByRefType(),
+                typeof(Action<Thing, int>),
+                typeof(Predicate<IntVec3>),
+                typeof(Rot4?),
+                typeof(int)
+            });
+        }
+
+        private static bool Prefix(Thing thing, ref Thing lastResultingThing, ref bool __result)
+        {
+            Building_StorageCore core = Patch_ToilsRecipe_SpecificCoreStore.ActiveTargetCore;
+            if (core == null || thing == null || thing.Destroyed || thing.Spawned) return true;
+            if (!UniversalStorageCore.IsCoreOwnedByPlayer(core)
+                || !core.IsUsableNow
+                || !core.HaulDestinationEnabled
+                || !core.Accepts(thing))
+            {
+                return true;
+            }
+            int total = thing.stackCount;
+            if (total <= 0) return true;
+
+            int stored = core.TryStore(thing, total);
+            if (stored >= total || thing.Destroyed || thing.stackCount <= 0 || ReferenceEquals(thing.ParentHolder, core))
+            {
+                lastResultingThing = thing;
+                __result = true;
+                return false;
+            }
+            return true;
         }
     }
 }

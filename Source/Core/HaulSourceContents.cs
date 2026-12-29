@@ -216,18 +216,48 @@ namespace DigitalStorage.Core
         }
 
         /// <summary>两个作用域共用的选取内核。<paramref name="sources"/> 是调用方给的缓冲。</summary>
+        [ThreadStatic]
+        private static List<Thing> tmpNonCore;
+
         private static Thing FindBestIn(List<IHaulSource> sources, Func<Thing, float> score, Predicate<Thing> validator)
         {
+            if (sources == null || sources.Count == 0 || validator == null) return null;
+
             Thing best = null;
             float bestScore = float.MinValue;
 
             for (int i = 0; i < sources.Count; i++)
             {
-                tmpThings.Clear();
-                ThingOwnerUtility.GetAllThingsRecursively(sources[i], tmpThings);
-                for (int j = 0; j < tmpThings.Count; j++)
+                IHaulSource src = sources[i];
+                if (src == null) continue;
+
+                Building_StorageCore core = src as Building_StorageCore;
+                if (core != null)
                 {
-                    Thing t = tmpThings[j];
+                    ThingOwner held = core.GetDirectlyHeldThings();
+                    if (held == null) continue;
+                    int count = held.Count;
+                    for (int j = 0; j < count; j++)
+                    {
+                        Thing t = held[j];
+                        if (t == null || t.Destroyed || !validator(t)) continue;
+
+                        float s = (score != null) ? score(t) : 0f;
+                        if (best == null || s > bestScore)
+                        {
+                            best = t;
+                            bestScore = s;
+                        }
+                    }
+                    continue;
+                }
+
+                if (tmpNonCore == null) tmpNonCore = new List<Thing>(32);
+                tmpNonCore.Clear();
+                ThingOwnerUtility.GetAllThingsRecursively(src, tmpNonCore, allowUnreal: true);
+                for (int j = 0; j < tmpNonCore.Count; j++)
+                {
+                    Thing t = tmpNonCore[j];
                     if (t == null || t.Destroyed || !validator(t)) continue;
 
                     float s = (score != null) ? score(t) : 0f;
@@ -237,8 +267,8 @@ namespace DigitalStorage.Core
                         bestScore = s;
                     }
                 }
+                tmpNonCore.Clear();
             }
-            tmpThings.Clear();
             return best;
         }
 
@@ -273,19 +303,34 @@ namespace DigitalStorage.Core
         {
             if (map == null || def == null) return 0;
 
+            List<IHaulSource> sources = map.haulDestinationManager != null
+                ? map.haulDestinationManager.AllHaulSourcesListForReading
+                : null;
+            if (sources == null || sources.Count == 0) return 0;
+
             int total = 0;
-            List<IHaulSource> sources = EnabledSources(map);
             for (int i = 0; i < sources.Count; i++)
             {
-                tmpThings.Clear();
-                ThingOwnerUtility.GetAllThingsRecursively(sources[i], tmpThings);
-                for (int j = 0; j < tmpThings.Count; j++)
+                IHaulSource src = sources[i];
+                if (src == null || !src.HaulSourceEnabled) continue;
+
+                Building_StorageCore core = src as Building_StorageCore;
+                if (core != null)
                 {
-                    Thing t = tmpThings[j];
+                    total += CoreInventoryIndex.CountRawInCore(core, def);
+                    continue;
+                }
+
+                if (tmpNonCore == null) tmpNonCore = new List<Thing>(32);
+                tmpNonCore.Clear();
+                ThingOwnerUtility.GetAllThingsRecursively(src, tmpNonCore, allowUnreal: true);
+                for (int j = 0; j < tmpNonCore.Count; j++)
+                {
+                    Thing t = tmpNonCore[j];
                     if (t != null && !t.Destroyed && t.def == def) total += t.stackCount;
                 }
+                tmpNonCore.Clear();
             }
-            tmpThings.Clear();
             return total;
         }
 

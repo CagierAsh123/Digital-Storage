@@ -44,10 +44,27 @@ namespace DigitalStorage.Services
     /// </summary>
     public class MapComponent_HopperSupply : MapComponent
     {
-        /// <summary>原版 <c>WorkGiver_CookFillHopper.JobOnThing</c> 里的 0.35f：格子上那堆超过它就不再补。</summary>
         private const float AlreadyFilledFraction = 0.35f;
 
         private static readonly List<Thing> tmpCandidates = new List<Thing>();
+        private static List<ThingDef> cachedHopperDefs;
+
+        private static List<ThingDef> GetHopperDefs()
+        {
+            if (cachedHopperDefs != null) return cachedHopperDefs;
+            List<ThingDef> defs = new List<ThingDef>();
+            List<ThingDef> all = DefDatabase<ThingDef>.AllDefsListForReading;
+            for (int i = 0; i < all.Count; i++)
+            {
+                ThingDef d = all[i];
+                if (d != null && d.building != null && d.building.isHopper)
+                {
+                    defs.Add(d);
+                }
+            }
+            cachedHopperDefs = defs;
+            return cachedHopperDefs;
+        }
 
         public MapComponent_HopperSupply(Map map) : base(map)
         {
@@ -55,24 +72,37 @@ namespace DigitalStorage.Services
 
         public override void MapComponentTick()
         {
+            if (map == null || Find.TickManager == null) return;
+
             // 相位节流：每 15 tick 扫一次本图料斗（0.25 秒内到账，人眼无差别）。
             if ((Find.TickManager.TicksGame + map.uniqueID) % 15 != 0) return;
 
-            List<Thing> hoppers;
+            List<ThingDef> hopperDefs = GetHopperDefs();
+            if (hopperDefs.Count == 0) return;
+
+            List<Building_Storage> hoppers = new List<Building_Storage>();
             try
             {
-                // 原版自己也是这么找料斗的（WorkGiver_CookFillHopper 用 ThingRequest.ForDef(Hopper)）。
-                hoppers = map.listerThings.ThingsOfDef(ThingDefOf.Hopper);
+                for (int i = 0; i < hopperDefs.Count; i++)
+                {
+                    List<Thing> things = map.listerThings != null ? map.listerThings.ThingsOfDef(hopperDefs[i]) : null;
+                    if (things == null) continue;
+                    for (int j = 0; j < things.Count; j++)
+                    {
+                        Building_Storage hs = things[j] as Building_Storage;
+                        if (hs != null && hs.Spawned && !hs.Destroyed && hs.Faction == Faction.OfPlayer)
+                        {
+                            hoppers.Add(hs);
+                        }
+                    }
+                }
             }
             catch (Exception)
             {
-                return; // 列表被别的东西改坏了：这一轮算了，下一轮再来
+                return;
             }
-            if (hoppers == null || hoppers.Count == 0) return;
+            if (hoppers.Count == 0) return;
 
-            // 候选表**一轮只汇总一次**：GatherContents 是 O(核心数 × 核心内容物数)，
-            // 原先每台料斗都各扫一遍（20 台料斗 + 3000 堆 = 每轮 6 万次迭代）。
-            // 快照里被前一台料斗取走的堆会失效（ParentHolder 变 null / Destroyed），TrySupply 逐件复查。
             tmpCandidates.Clear();
             try
             {
@@ -83,7 +113,7 @@ namespace DigitalStorage.Services
                 Log.ErrorOnce("[DigitalStorage] 料斗候选汇总异常（本轮跳过）：" + e, 0x44534851);
                 return;
             }
-            if (tmpCandidates.Count == 0) return; // 没料可投，整轮省掉
+            if (tmpCandidates.Count == 0) return;
 
             for (int i = 0; i < hoppers.Count; i++)
             {
@@ -98,27 +128,22 @@ namespace DigitalStorage.Services
             }
         }
 
-        private void TrySupply(Thing thing, List<Thing> candidates)
+        private void TrySupply(Building_Storage hopper, List<Thing> candidates)
         {
-            if (thing == null || thing.Destroyed || !thing.Spawned) return;
-
-            Building_Storage hopper = thing as Building_Storage;
-            if (hopper == null || hopper.def == null || hopper.def.building == null) return;
-            if (!hopper.def.building.isHopper) return;
+            if (hopper == null || hopper.Destroyed || !hopper.Spawned) return;
 
             SlotGroup slotGroup = hopper.GetSlotGroup();
             if (slotGroup == null || slotGroup.Settings == null) return;
 
             IntVec3 cell = hopper.Position;
 
-            // ① 原版第一道闸：格子上已有的原料堆占了多少（原版取"最后一个命中的"）。
             Thing existing = null;
             List<Thing> cellThings = cell.GetThingList(map);
             for (int i = 0; i < cellThings.Count; i++)
             {
                 Thing t = cellThings[i];
                 if (t == null || t.def == null) continue;
-                if (t.def.category != ThingCategory.Item) continue; // 料斗自己也在格子上，跳过建筑
+                if (t.def.category != ThingCategory.Item) continue;
                 if (!Building_NutrientPasteDispenser.IsAcceptableFeedstock(t.def)) continue;
                 existing = t;
             }
@@ -127,50 +152,52 @@ namespace DigitalStorage.Services
             if (existing != null)
             {
                 int stackLimit = Math.Max(1, existing.def.stackLimit);
-                if ((float)existing.stackCount / stackLimit > AlreadyFilledFraction) return; // 原版同一道闸
+                if ((float)existing.stackCount / stackLimit > AlreadyFilledFraction) return;
                 capacity = stackLimit - existing.stackCount;
             }
             else
             {
-                capacity = 0; // 空格子：下面按挑中的 def 的 stackLimit 定（原版 fitInStoreCell 语义）
+                capacity = 0;
             }
             if (existing != null && capacity <= 0) return;
 
             ReservationManager resMgr = map.reservationManager;
-            if (resMgr != null && resMgr.IsReservedByAnyoneOf(hopper, Faction.OfPlayer)) return; // 有搬运工在路上
-
-            // ② 从核心挑一件（判据全是原版自己的）。候选表由调用方一轮汇总一次，这里只读。
+            if (resMgr != null && resMgr.IsReservedByAnyoneOf(hopper, Faction.OfPlayer)) return;
 
             Thing pick = null;
+            int pickFree = 0;
             for (int i = 0; i < candidates.Count; i++)
             {
                 Thing t = candidates[i];
                 if (t == null || t.Destroyed || t.def == null) continue;
-                if (!(t.ParentHolder is Building_StorageCore)) continue; // 只搬核心里的
+                Building_StorageCore core = t.ParentHolder as Building_StorageCore;
+                if (core == null || !UniversalStorageCore.IsCoreOwnedByPlayer(core) || !core.HaulSourceEnabled) continue;
                 if (t.IsForbidden(Faction.OfPlayer)) continue;
                 if (resMgr != null && resMgr.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
-                if (existing != null && t.def != existing.def) continue; // 格子上有料时只补同一个 def
-                if (!t.def.IsNutritionGivingIngestible) continue;
-                if (t.def.ingestible == null) continue;
+
+                int free = UniversalStorageCore.GetAvailableStackCount(t);
+                if (free <= 0) continue;
+
+                if (existing != null && t.def != existing.def) continue;
+                if (!t.def.IsNutritionGivingIngestible || t.def.ingestible == null) continue;
 
                 FoodPreferability preferability = t.def.ingestible.preferability;
                 if (preferability != FoodPreferability.RawBad && preferability != FoodPreferability.RawTasty) continue;
 
                 if (!Building_NutrientPasteDispenser.IsAcceptableFeedstock(t.def)) continue;
-                if (!slotGroup.Settings.AllowedToAccept(t)) continue; // 料斗自己的过滤器
+                if (!slotGroup.Settings.AllowedToAccept(t)) continue;
 
                 pick = t;
+                pickFree = free;
                 break;
             }
             if (pick == null) return;
 
-            // ③ 数量：空格子给一整堆（= 原版 fitInStoreCell），有料就把那一堆补满。
             int count = existing != null
-                ? Math.Min(pick.stackCount, capacity)
-                : Math.Min(pick.stackCount, Math.Max(1, pick.def.stackLimit));
+                ? Math.Min(pickFree, capacity)
+                : Math.Min(pickFree, Math.Max(1, pick.def.stackLimit));
             if (count <= 0) return;
 
-            // ④ 直塞到料斗那一格。放不进去 ⇒ TakeAndPlace 把货原样还回核心，一件不丢。
             CoreSupply.TakeAndPlace(pick, count,
                 taken => GenPlace.TryPlaceThing(taken, cell, map, ThingPlaceMode.Direct));
         }

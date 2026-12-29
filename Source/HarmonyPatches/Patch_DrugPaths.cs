@@ -52,16 +52,16 @@ namespace DigitalStorage.HarmonyPatches
         {
             reason = null;
             if (pawn?.Map == null) { reason = "pawn/map null"; return null; }
+            if (!UniversalStorageCore.CanPawnUseCore(pawn)) { reason = "faction gate"; return null; }
 
             Map map = pawn.Map;
-            ReservationManager res = map.reservationManager;
             int seen = 0, rejected = 0, reserved = 0;
 
             Thing best = HaulSourceContents.FindBestIncludingRemote(map, null, t =>
             {
                 seen++;
                 if (!validator(t)) { rejected++; return false; }
-                if (res != null && res.IsReserved(t)) { reserved++; return false; }
+                if (!UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn)) { reserved++; return false; }
                 return true;
             });
 
@@ -71,8 +71,12 @@ namespace DigitalStorage.HarmonyPatches
                 return null;
             }
 
-            Thing taken = HaulSourceContents.ExtractToFeet(best, 1, pawn);
-            if (taken == null) { reason = "extract failed (容器没货/脚下放不下)"; return null; }
+            Thing taken;
+            if (!UniversalStorageCore.TryExtractForPawn(best, 1, pawn, out taken))
+            {
+                reason = "extract failed (容器没货/脚下放不下)";
+                return null;
+            }
 
             reason = "ok: " + taken.def.defName;
             return taken;
@@ -89,6 +93,8 @@ namespace DigitalStorage.HarmonyPatches
         [HarmonyPostfix]
         internal static void Postfix(Pawn pawn, ref Job __result)
         {
+            if (!UniversalStorageCore.CanPawnUseCore(pawn)) return;
+
             bool debug = DigitalStorage.Settings.DigitalStorageSettings.enableDebugLog
                          && ConsumePatchUtil.ShouldLog("ChemNeed");
             if (debug)
@@ -166,6 +172,8 @@ namespace DigitalStorage.HarmonyPatches
         [HarmonyPostfix]
         internal static void Postfix(Pawn pawn, ref Job __result)
         {
+            if (!UniversalStorageCore.CanPawnUseCore(pawn)) return;
+
             bool debug = DigitalStorage.Settings.DigitalStorageSettings.enableDebugLog
                          && ConsumePatchUtil.ShouldLog("ChemDep");
             if (debug)
@@ -224,7 +232,7 @@ namespace DigitalStorage.HarmonyPatches
 
             if (pawn.drugs != null
                 && !pawn.drugs.CurrentPolicy[drug.def].allowedForAddiction
-                && (!pawn.InMentalState || pawn.MentalStateDef.ignoreDrugPolicy))
+                && (!pawn.InMentalState || pawn.MentalStateDef == null || !pawn.MentalStateDef.ignoreDrugPolicy))
                 return false;
 
             return true;
@@ -252,6 +260,8 @@ namespace DigitalStorage.HarmonyPatches
         [HarmonyPostfix]
         internal static void Postfix(Pawn pawn, Predicate<Thing> extraValidator, ref Thing __result)
         {
+            if (!UniversalStorageCore.CanPawnUseCore(pawn)) return;
+
             bool debug = DigitalStorage.Settings.DigitalStorageSettings.enableDebugLog
                          && ConsumePatchUtil.ShouldLog("JoyDrug");
             if (debug)

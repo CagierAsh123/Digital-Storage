@@ -2,7 +2,10 @@ using System;
 using System.Collections.Generic;
 using DigitalStorage.AI;
 using DigitalStorage.Components;
+using DigitalStorage.Core;
+using HarmonyLib;
 using RimWorld;
+using RimWorld.Planet;
 using Verse;
 using Verse.AI;
 
@@ -196,95 +199,166 @@ namespace DigitalStorage.Backpack
         }
 
         /// <summary>
-        /// 把背包内容退回**最近的可用核心**，返回退回的数量。
-        /// 没有可用核心（没造 / 断电 / 不在图上）时原样留在背包里，等下一个检查周期 —— 不丢物。
+        /// 把背包内容按「本图核心（优先级降序 → 距离升序）→ 跨图核心（优先级降序）」依次退回己方可用核心。
         /// </summary>
         public int ReturnContentsToCore()
         {
             ThingOwner held = GetDirectlyHeldThings();
-            if (held.Count == 0) return 0;
+            if (held == null || held.Count == 0) return 0;
 
             Pawn pawn = Pawn;
-            Map map = (pawn == null) ? null : pawn.MapHeld;
-            if (map == null) return 0; // 远行队 / 载具里：跟着小人走，落地时再处理
+            Map localMap = pawn != null ? pawn.MapHeld : null;
+            IntVec3 origin = pawn != null ? pawn.PositionHeld : IntVec3.Invalid;
 
-            Building_StorageCore core = FindNearestCore(map, pawn.PositionHeld);
-            // 【跨图】本图一个可用核心都没有 → 退回**任意图**上最近的核心。
-            // 场景：小人带着从 a 图取来的料坐运输舱到了 b 图（b 图还没造核心）。
-            // 没有这条兜底，那批料会一直躺在背包里（不丢，但等于被藏起来了）。
-            // 注意远行队 / 太空里 pawn.MapHeld 为 null ⇒ 上面已经 return 0，料跟着人走。
-            if (core == null) core = FindNearestCoreGlobal(pawn.PositionHeld);
-            if (core == null) return 0;
+            List<Building_StorageCore> cores = CollectOrderedDestinationCores(localMap, origin);
+            if (cores.Count == 0) return 0;
 
-            int moved = 0;
+            int totalStored = 0;
             for (int i = held.Count - 1; i >= 0; i--)
             {
-                Thing t = held[i];
-                if (t == null) continue;
+                Thing item = held[i];
+                if (item == null || item.Destroyed || item.stackCount <= 0) continue;
 
-                moved += core.TryStore(t, t.stackCount);
-            }
-            return moved;
-        }
-
-        private static Building_StorageCore FindNearestCore(Map map, IntVec3 from)
-        {
-            return Nearest(CoreFinder.AllUsableCores(map), from);
-        }
-
-        /// <summary>本图没有可用核心时的兜底：全游戏最近的核心（见调用处的跨图注释）。</summary>
-        private static Building_StorageCore FindNearestCoreGlobal(IntVec3 from)
-        {
-            return Nearest(CoreFinder.AllUsableCoresGlobal(), from);
-        }
-
-        private static Building_StorageCore Nearest(List<Building_StorageCore> cores, IntVec3 from)
-        {
-            Building_StorageCore best = null;
-            int bestDist = int.MaxValue;
-
-            for (int i = 0; i < cores.Count; i++)
-            {
-                Building_StorageCore core = cores[i];
-                if (core == null) continue;
-
-                int dist = (core.Position - from).LengthHorizontalSquared;
-                if (best == null || dist < bestDist)
+                for (int c = 0; c < cores.Count; c++)
                 {
-                    best = core;
-                    bestDist = dist;
+                    if (item.Destroyed || item.stackCount <= 0 || !ReferenceEquals(item.holdingOwner, held)) break;
+                    Building_StorageCore core = cores[c];
+                    if (!core.Accepts(item)) continue;
+                    int stored = core.TryStore(item, item.stackCount);
+                    if (stored > 0) totalStored += stored;
                 }
             }
-            return best;
+            return totalStored;
+        }
+
+        private static List<Building_StorageCore> CollectOrderedDestinationCores(Map localMap, IntVec3 origin)
+        {
+            List<Building_StorageCore> local = new List<Building_StorageCore>();
+            List<Building_StorageCore> remote = new List<Building_StorageCore>();
+            List<Map> maps = Find.Maps;
+            if (maps != null)
+            {
+                for (int m = 0; m < maps.Count; m++)
+                {
+                    Map map = maps[m];
+                    List<IHaulSource> sources = map != null && map.haulDestinationManager != null
+                        ? map.haulDestinationManager.AllHaulSourcesListForReading
+                        : null;
+                    if (sources == null) continue;
+
+                    for (int i = 0; i < sources.Count; i++)
+                    {
+                        Building_StorageCore core = sources[i] as Building_StorageCore;
+                        if (core != null
+                            && UniversalStorageCore.IsCoreOwnedByPlayer(core)
+                            && core.IsUsableNow
+                            && core.HaulDestinationEnabled)
+                        {
+                            if (map == localMap) local.Add(core);
+                            else remote.Add(core);
+                        }
+                    }
+                }
+            }
+
+            if (local.Count > 1)
+            {
+                local.Sort((a, b) =>
+                {
+                    int prio = ((int)b.GetStoreSettings().Priority).CompareTo((int)a.GetStoreSettings().Priority);
+                    if (prio != 0) return prio;
+                    if (origin.IsValid)
+                    {
+                        int da = (a.Position - origin).LengthHorizontalSquared;
+                        int db = (b.Position - origin).LengthHorizontalSquared;
+                        return da.CompareTo(db);
+                    }
+                    return 0;
+                });
+            }
+            if (remote.Count > 1)
+            {
+                remote.Sort((a, b) => ((int)b.GetStoreSettings().Priority).CompareTo((int)a.GetStoreSettings().Priority));
+            }
+
+            local.AddRange(remote);
+            return local;
         }
 
         /// <summary>
-        /// 清空到背包之外（落地优先，落不下塞原版背包）。**只在倒地/死亡/hediff 移除时用**，
-        /// 正常路径是 <see cref="ReturnContentsToCore"/>。
+        /// 清空到背包之外（落地优先并标记防吸回；离图远行队内若死亡/叛变则转交己方同行成员，绝不丢物或资敌）。
         /// </summary>
         public void EjectAll()
         {
             ThingOwner held = GetDirectlyHeldThings();
-            if (held.Count == 0) return;
+            if (held == null || held.Count == 0) return;
 
             Pawn pawn = Pawn;
-            Map map = (pawn == null) ? null : pawn.MapHeld;
+            Map map = pawn != null ? pawn.MapHeld : null;
             if (map != null && pawn.PositionHeld.IsValid)
-                held.TryDropAll(pawn.PositionHeld, map, ThingPlaceMode.Near);
+            {
+                held.TryDropAll(pawn.PositionHeld, map, ThingPlaceMode.Near, (dropped, _) =>
+                {
+                    if (dropped != null && !dropped.Destroyed)
+                    {
+                        CompAutoIngest.MarkWithdrawn(dropped);
+                    }
+                });
+            }
 
-            // 还剩下的 = 地上放不下，或人不在图上（远行队）：交给原版背包，随小人走
-            if (held.Count == 0 || pawn == null || pawn.inventory == null || pawn.inventory.innerContainer == null)
+            if (held.Count == 0 || pawn == null) return;
+
+            Caravan caravan = pawn.GetCaravan();
+            if (caravan != null && (pawn.Dead || pawn.Faction != Faction.OfPlayer))
+            {
+                TransferBackpackToCaravan(held, pawn, caravan);
                 return;
+            }
 
+            if (pawn.Faction == Faction.OfPlayer && pawn.inventory != null && pawn.inventory.innerContainer != null)
+            {
+                for (int i = held.Count - 1; i >= 0; i--)
+                {
+                    Thing t = held[i];
+                    if (t == null || t.Destroyed) continue;
+
+                    Thing taken = held.Take(t, t.stackCount);
+                    if (taken != null && !pawn.inventory.innerContainer.TryAdd(taken, true))
+                    {
+                        if (caravan != null)
+                        {
+                            CaravanInventoryUtility.GiveThing(caravan, taken);
+                        }
+                        else
+                        {
+                            held.TryAdd(taken, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        internal static void TransferBackpackToCaravan(ThingOwner held, Pawn excludePawn, Caravan caravan)
+        {
+            if (held == null || held.Count == 0 || caravan == null) return;
+
+            List<Pawn> ignore = new List<Pawn> { excludePawn };
             for (int i = held.Count - 1; i >= 0; i--)
             {
-                Thing t = held[i];
-                if (t == null) continue;
+                Thing item = held[i];
+                if (item == null || item.Destroyed) continue;
 
-                Thing taken = held.Take(t, t.stackCount);
+                Thing taken = held.Take(item, item.stackCount);
                 if (taken == null) continue;
 
-                if (!pawn.inventory.innerContainer.TryAdd(taken, true)) Return(held, taken);
+                Pawn receiver = CaravanInventoryUtility.FindPawnToMoveInventoryTo(
+                    taken, caravan.PawnsListForReading, ignore, excludePawn);
+                if (receiver != null && receiver.inventory != null && receiver.inventory.innerContainer != null
+                    && receiver.inventory.innerContainer.TryAdd(taken, true))
+                {
+                    continue;
+                }
+                CaravanInventoryUtility.GiveThing(caravan, taken);
             }
         }
 
@@ -322,6 +396,8 @@ namespace DigitalStorage.Backpack
                 if (cur != null && cur.def == JobDefOf.DoBill) return;
 
                 ReturnContentsToCore();
+                // 核心全满/断电导致退不回时，立即弹出避免物品长期困在不可见的虚拟背包内
+                if (Count > 0) EjectAll();
             }
             catch (Exception e)
             {
@@ -354,16 +430,68 @@ namespace DigitalStorage.Backpack
         public override void CompPostPostRemoved()
         {
             base.CompPostPostRemoved();
-            // hediff 被移除（含死亡后清理）⇒ owner 即将消失，内容物必须先交出去。
-            // 同样自吞异常：移除 hediff 的时机由别人决定（读档、派系变更、SpawnSetup），
-            // 我们抛出去会把调用方打断在半路。
+            // hediff 被移除（含死亡后清理）⇒ 先退核心再弹出，确保绝不丢物
             try
             {
-                EjectAll();
+                if (Count > 0) ReturnContentsToCore();
+                if (Count > 0) EjectAll();
             }
             catch (Exception e)
             {
                 Log.ErrorOnce("[DigitalStorage] 背包移除时清空失败（物品仍在背包对象里）：" + e, 0x44534254);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 死亡前抢救虚拟背包内容物（尤其是远行队中死亡时，Postfix 阶段远行队成员已被移除）。
+    /// </summary>
+    [HarmonyPatch(typeof(Pawn), nameof(Pawn.Kill))]
+    internal static class Patch_Pawn_Kill_RescueBackpackPreDeath
+    {
+        private static void Prefix(Pawn __instance)
+        {
+            RescueBackpackBeforeRemoval(__instance, isDeathOrVanish: true);
+        }
+
+        internal static void RescueBackpackBeforeRemoval(Pawn pawn, bool isDeathOrVanish)
+        {
+            if (pawn == null || pawn.Destroyed) return;
+            try
+            {
+                HediffComp_Backpack bp = HediffComp_Backpack.For(pawn);
+                if (bp == null || bp.Count <= 0) return;
+
+                bp.ReturnContentsToCore();
+                if (bp.Count <= 0) return;
+
+                if (pawn.MapHeld != null && pawn.PositionHeld.IsValid)
+                {
+                    bp.EjectAll();
+                    return;
+                }
+
+                Caravan caravan = pawn.GetCaravan();
+                if (caravan != null && isDeathOrVanish)
+                {
+                    HediffComp_Backpack.TransferBackpackToCaravan(bp.GetDirectlyHeldThings(), pawn, caravan);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.ErrorOnce("[DigitalStorage] 死亡/消失前抢救背包内容物失败：" + ex, 0x44534255);
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(Pawn), nameof(Pawn.Destroy))]
+    internal static class Patch_Pawn_Destroy_RescueBackpackOnVanish
+    {
+        private static void Prefix(Pawn __instance, DestroyMode mode)
+        {
+            if (mode == DestroyMode.Vanish)
+            {
+                Patch_Pawn_Kill_RescueBackpackPreDeath.RescueBackpackBeforeRemoval(__instance, isDeathOrVanish: true);
             }
         }
     }

@@ -24,7 +24,7 @@ namespace DigitalStorage.HarmonyPatches
         static void Postfix(Pawn healer, Pawn patient, bool onlyUseInventory, ref Thing __result)
         {
             if (__result != null || onlyUseInventory) return;
-            if (healer?.Map == null || patient == null) return;
+            if (healer?.Map == null || patient == null || !UniversalStorageCore.CanPawnUseCore(healer)) return;
 
             MedicalCareCategory medCare = patient.playerSettings?.medCare ?? MedicalCareCategory.NoMeds;
             if (medCare <= MedicalCareCategory.NoMeds) return;
@@ -32,15 +32,16 @@ namespace DigitalStorage.HarmonyPatches
             int needed = Medicine.GetMedicineCountToFullyHeal(patient);
             if (needed <= 0) return;
 
+            // 纯只读查询：由 StartJob 延迟物化
             Thing best = HaulSourceContents.FindBestIncludingRemote(
                 healer.Map,
                 t => t.def.GetStatValueAbstract(StatDefOf.MedicalPotency),
-                t => t.def.IsMedicine && medCare.AllowsMedicine(t.def));
+                t => t.def != null
+                    && t.def.IsMedicine
+                    && MedicalCareUtility.AllowsMedicine(medCare, t.def)
+                    && UniversalStorageCore.IsCoreItemReservableForPawn(t, healer));
 
-            if (best == null) return;
-
-            Thing taken = HaulSourceContents.ExtractToFeet(best, needed, healer);
-            if (taken != null) __result = taken;
+            if (best != null) __result = best;
         }
     }
 }

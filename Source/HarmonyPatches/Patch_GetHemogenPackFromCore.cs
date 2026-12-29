@@ -29,8 +29,7 @@ namespace DigitalStorage.HarmonyPatches
         static void Postfix(Pawn pawn, ref Thing __result)
         {
             if (__result != null) return;
-            if (pawn?.MapHeld == null) return;
-            if (!ConsumePatchUtil.PawnMayUseCore(pawn)) return;
+            if (pawn?.MapHeld == null || !UniversalStorageCore.CanPawnUseCore(pawn)) return;
 
             Gene_Hemogen gene = pawn.genes?.GetFirstGeneOfType<Gene_Hemogen>();
             if (gene == null) return;
@@ -42,12 +41,12 @@ namespace DigitalStorage.HarmonyPatches
             Thing pack = HaulSourceContents.FindBestIncludingRemote(
                 pawn.MapHeld, null,
                 t => t.def == ThingDefOf.HemogenPack
-                     && !t.IsForbidden(pawn)
-                     && pawn.CanReserve(t));
-            if (pack == null) return;
-
-            Thing taken = HaulSourceContents.ExtractToFeet(pack, Mathf.Min(needed, pack.stackCount), pawn);
-            if (taken != null) __result = taken;
+                     && UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn));
+            Thing extracted;
+            if (pack != null && UniversalStorageCore.TryExtractForPawn(pack, needed, pawn, out extracted))
+            {
+                __result = extracted;
+            }
         }
     }
 }
