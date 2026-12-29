@@ -184,44 +184,30 @@ namespace DigitalStorage.AI
         }
 
         // ===================================================================
-        // 一、把「核心里现有多少」摊平成 def → 件数 + 实物堆
+        // 一、按需懒查核心存货（CoreInventoryIndex O(1)，避免全核心拷贝与排序）
         // ===================================================================
+
+        private static readonly Dictionary<ThingDef, List<RecipeDef>> ProducersByProduct =
+            new Dictionary<ThingDef, List<RecipeDef>>(256);
+        private static int indexedProducerDefCount = -1;
 
         private static bool FillAvail(Ctx ctx)
         {
-            List<Thing> pool = new List<Thing>();
-            HaulSourceContents.CollectDirect(ctx.map, pool);
-            for (int i = 0; i < pool.Count; i++)
+            List<IHaulSource> sources = (ctx.map != null && ctx.map.haulDestinationManager != null)
+                ? ctx.map.haulDestinationManager.AllHaulSourcesListForReading
+                : null;
+            if (sources == null || sources.Count == 0) return false;
+
+            for (int i = 0; i < sources.Count; i++)
             {
-                Thing t = pool[i];
-                if (t == null || t.Destroyed || t.def == null || t.stackCount <= 0) continue;
-
-                // 只认**本图核心**（背包里的东西 ParentHolder 是 pawn，会在这里被挡掉；
-                // BillCraftFunnel 的扣料守卫同样要求核心里，这里不一致会在结算时炸）
-                Building_StorageCore core = t.ParentHolder as Building_StorageCore;
-                if (core == null || core.Map != ctx.map) continue;
-
-                int n;
-                ctx.avail.TryGetValue(t.def, out n);
-                // 只算**还能被认领**的量：别的线已经按量占掉的部分不能重复算，
-                // 否则这里觉得"够"，Collect 时才发现不够 ⇒ 白跑一轮展开。
-                ctx.avail[t.def] = n + CraftIngredientClaims.FreeAmountOf(t);
-
-                List<Thing> list;
-                if (!ctx.stacks.TryGetValue(t.def, out list))
+                Building_StorageCore core = sources[i] as Building_StorageCore;
+                if (core != null && core.HaulSourceEnabled && core.Spawned && !core.Destroyed)
                 {
-                    list = new List<Thing>();
-                    ctx.stacks[t.def] = list;
+                    ThingOwner held = core.GetDirectlyHeldThings();
+                    if (held != null && held.Count > 0) return true;
                 }
-                list.Add(t);
             }
-
-            // 大堆优先：一堆积对应一条原料，少一次 SplitOff
-            foreach (KeyValuePair<ThingDef, List<Thing>> kv in ctx.stacks)
-            {
-                kv.Value.Sort((a, b) => b.stackCount.CompareTo(a.stackCount));
-            }
-            return ctx.avail.Count > 0;
+            return false;
         }
 
         private static HashSet<ThingDef> BenchDefs(CompBillAutomation comp)
@@ -331,8 +317,46 @@ namespace DigitalStorage.AI
 
         private static int AvailOf(Ctx ctx, ThingDef def)
         {
+            if (ctx == null || def == null) return 0;
             int n;
-            return ctx.avail.TryGetValue(def, out n) ? n : 0;
+            if (ctx.avail.TryGetValue(def, out n)) return n;
+
+            int totalFree = 0;
+            List<Thing> list = null;
+            List<IHaulSource> sources = (ctx.map != null && ctx.map.haulDestinationManager != null)
+                ? ctx.map.haulDestinationManager.AllHaulSourcesListForReading
+                : null;
+            if (sources != null)
+            {
+                for (int s = 0; s < sources.Count; s++)
+                {
+                    Building_StorageCore core = sources[s] as Building_StorageCore;
+                    if (core == null || !core.HaulSourceEnabled || !core.Spawned || core.Destroyed || core.Map != ctx.map)
+                    {
+                        continue;
+                    }
+                    List<Thing> coreStacks = CoreInventoryIndex.GetStacksOfDef(core, def);
+                    for (int i = 0; i < coreStacks.Count; i++)
+                    {
+                        Thing t = coreStacks[i];
+                        if (t == null || t.Destroyed || t.stackCount <= 0 || t.ParentHolder != core) continue;
+                        totalFree += CraftIngredientClaims.FreeAmountOf(t);
+                        if (list == null) list = new List<Thing>(4);
+                        list.Add(t);
+                    }
+                }
+            }
+
+            if (list != null)
+            {
+                if (list.Count > 1)
+                {
+                    list.Sort(delegate(Thing a, Thing b) { return b.stackCount.CompareTo(a.stackCount); });
+                }
+                ctx.stacks[def] = list;
+            }
+            ctx.avail[def] = totalFree;
+            return totalFree;
         }
 
         private static void AddNeed(Ctx ctx, ThingDef def, int n)
@@ -391,6 +415,39 @@ namespace DigitalStorage.AI
             return n;
         }
 
+        private static void EnsureProducerIndexFresh()
+        {
+            List<RecipeDef> all = DefDatabase<RecipeDef>.AllDefsListForReading;
+            int count = (all != null) ? all.Count : 0;
+            if (indexedProducerDefCount == count) return;
+
+            ProducersByProduct.Clear();
+            indexedProducerDefCount = count;
+            if (all == null) return;
+
+            HashSet<ThingDef> seenProducts = new HashSet<ThingDef>();
+            for (int i = 0; i < count; i++)
+            {
+                RecipeDef r = all[i];
+                if (r == null || r.UsesUnfinishedThing || r.IsSurgery || r.products == null || r.products.Count == 0) continue;
+                if (r.ingredients == null || r.ingredients.Count == 0 || !FixedIngredientsOnly(r)) continue;
+
+                seenProducts.Clear();
+                for (int p = 0; p < r.products.Count; p++)
+                {
+                    ThingDefCountClass prod = r.products[p];
+                    if (prod == null || prod.thingDef == null || prod.count <= 0 || !seenProducts.Add(prod.thingDef)) continue;
+                    List<RecipeDef> list;
+                    if (!ProducersByProduct.TryGetValue(prod.thingDef, out list))
+                    {
+                        list = new List<RecipeDef>(2);
+                        ProducersByProduct[prod.thingDef] = list;
+                    }
+                    list.Add(r);
+                }
+            }
+        }
+
         /// <summary>
         /// 找一条「能在我们扫到的台子上做、研究已解锁、不用未完成品」的生产配方。
         /// 只认固定材料的配方 —— 与展开本身的边界一致。
@@ -400,25 +457,26 @@ namespace DigitalStorage.AI
             RecipeDef cached;
             if (ctx.producers.TryGetValue(def, out cached)) return cached;
 
+            EnsureProducerIndexFresh();
             RecipeDef best = null;
-            List<RecipeDef> all = DefDatabase<RecipeDef>.AllDefsListForReading;
-            for (int i = 0; i < all.Count; i++)
+            List<RecipeDef> candidates;
+            if (ProducersByProduct.TryGetValue(def, out candidates))
             {
-                RecipeDef r = all[i];
-                if (r == null || r == ctx.finalRecipe) continue;
-                if (r.UsesUnfinishedThing || r.IsSurgery) continue;
-                if (!r.AvailableNow) continue;
-                if (r.ingredients == null || r.ingredients.Count == 0) continue;
-                if (YieldOf(r, def) <= 0) continue;
-                if (!FixedIngredientsOnly(r)) continue;
-                if (!CraftableHere(ctx, r)) continue;
-
-                float mine = r.WorkAmountTotal(null);
-                float theirs = best == null ? 0f : best.WorkAmountTotal(null);
-                if (best == null || mine < theirs
-                    || (mine == theirs && string.Compare(r.defName, best.defName, StringComparison.Ordinal) < 0))
+                float bestWork = float.MaxValue;
+                for (int i = 0; i < candidates.Count; i++)
                 {
-                    best = r;
+                    RecipeDef r = candidates[i];
+                    if (r == null || r == ctx.finalRecipe) continue;
+                    if (!CraftableHere(ctx, r)) continue;
+                    if (!r.AvailableNow) continue;
+
+                    float mine = r.WorkAmountTotal(null);
+                    if (best == null || mine < bestWork
+                        || (mine == bestWork && string.Compare(r.defName, best.defName, StringComparison.Ordinal) < 0))
+                    {
+                        best = r;
+                        bestWork = mine;
+                    }
                 }
             }
 
@@ -436,18 +494,13 @@ namespace DigitalStorage.AI
             return true;
         }
 
-        /// <summary>这条配方在不在「扫描到的台子类型」能做的清单里（复用 <see cref="CraftUnlocks"/> 的缓存）。</summary>
+        /// <summary>这条配方在不在「扫描到的台子类型」能做的清单里（O(1) 查 CompBillAutomation.CanCraftDef 缓存）。</summary>
         private static bool CraftableHere(Ctx ctx, RecipeDef r)
         {
             if (ctx.benchDefs == null || ctx.benchDefs.Count == 0) return false;
             foreach (ThingDef bd in ctx.benchDefs)
             {
-                List<RecipeDef> rs = CraftUnlocks.For(bd);
-                if (rs == null) continue;
-                for (int i = 0; i < rs.Count; i++)
-                {
-                    if (ReferenceEquals(rs[i], r)) return true;
-                }
+                if (CompBillAutomation.CanCraftDef(bd, r)) return true;
             }
             return false;
         }

@@ -734,12 +734,16 @@ namespace DigitalStorage.Components
         /// <summary>这种建筑能不能做这个配方（= 台子解锁配方的判据，与菜单同源；按 ThingDef 做 O(1) 缓存）。</summary>
         internal static bool CanCraft(Thing bench, RecipeDef recipe)
         {
-            if (bench == null || recipe == null || bench.def == null) return false;
+            return bench != null && CanCraftDef(bench.def, recipe);
+        }
+
+        internal static bool CanCraftDef(ThingDef def, RecipeDef recipe)
+        {
+            if (def == null || recipe == null) return false;
             // AllRecipes：合并"XML 显式 <recipes>"与"产品 def 的 recipeMaker ⇒ recipeUsers"两路。
             // 用 def.recipes 会漏掉后者（工作台的配方绝大多数在后一路）。
-            List<RecipeDef> allRecipes = bench.def.AllRecipes;
+            List<RecipeDef> allRecipes = def.AllRecipes;
             if (allRecipes == null || allRecipes.Count == 0) return false;
-            ThingDef def = bench.def;
             HashSet<RecipeDef> set;
             int cachedCount;
             if (!BenchRecipeCache.TryGetValue(def, out set)
