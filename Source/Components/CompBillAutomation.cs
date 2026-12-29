@@ -650,26 +650,6 @@ namespace DigitalStorage.Components
             return line;
         }
 
-        /// <summary>
-        /// 把这一单的在产线数收到 <paramref name="want"/> 以内（并行上限调小时用）。
-        /// 优先收**空闲**的线（还没拿到料 ⇒ 让台子不亏任何进度），
-        /// 只有在全部都"手里有活"时才从尾部收（进度作废，但材料是完成那一刻才扣的，不会丢料）。
-        /// </summary>
-        private void TrimLinesTo(CraftPlan plan, int want)
-        {
-            if (want < 0) want = 0;
-            while (plan.lines.Count > want)
-            {
-                int victim = -1;
-                for (int i = plan.lines.Count - 1; i >= 0; i--)
-                {
-                    if (!plan.lines[i].HasWork) { victim = i; break; }
-                }
-                if (victim < 0) victim = plan.lines.Count - 1;
-                ReleaseLine(plan, victim);
-            }
-        }
-
         private void ReleaseLine(CraftPlan plan, int i)
         {
             CraftLine line = plan.lines[i];
@@ -798,23 +778,6 @@ namespace DigitalStorage.Components
                 n++;
             }
             return n;
-        }
-
-        /// <summary>
-        /// 挑一张能做这个配方、可用且本轮还没被占的台子。
-        /// （B1 之后"还能配几条线"由 <see cref="DemandLines"/> 决定，
-        /// 不再用"数一数有几张空台"——那个判据正是贪心占台的原因。）
-        /// </summary>
-        private Thing PickBench(RecipeDef recipe)
-        {
-            for (int i = 0; i < benches.Count; i++)
-            {
-                Thing b = benches[i];
-                if (!CanCraft(b, recipe) || !BenchUsable(b)) continue;
-                if (usedBenches.Contains(b)) continue;
-                return b;
-            }
-            return null;
         }
 
         // ===================================================================
@@ -1739,59 +1702,6 @@ namespace DigitalStorage.Components
             }
         }
 
-        /// <summary>沿配方依赖往下游走：哪些订单需要这条配方的产物（含自己）。</summary>
-        private HashSet<RecipeDef> CollectDownstream(RecipeDef start)
-        {
-            HashSet<RecipeDef> found = new HashSet<RecipeDef>();
-            if (start == null) return found;
-            found.Add(start);
-
-            Dictionary<RecipeDef, List<ThingDef>> produces = new Dictionary<RecipeDef, List<ThingDef>>();
-            for (int i = 0; i < plans.Count; i++)
-            {
-                CraftPlan plan = plans[i];
-                if (plan == null || plan.recipe == null || produces.ContainsKey(plan.recipe)) continue;
-                List<ThingDef> outs = new List<ThingDef>();
-                if (plan.recipe.products != null)
-                {
-                    for (int k = 0; k < plan.recipe.products.Count; k++)
-                    {
-                        ThingDefCountClass prod = plan.recipe.products[k];
-                        if (prod != null && prod.thingDef != null) outs.Add(prod.thingDef);
-                    }
-                }
-                produces[plan.recipe] = outs;
-            }
-
-            Queue<RecipeDef> q = new Queue<RecipeDef>();
-            q.Enqueue(start);
-            while (q.Count > 0)
-            {
-                RecipeDef rec = q.Dequeue();
-                List<ThingDef> myOut;
-                if (!produces.TryGetValue(rec, out myOut) || myOut == null || myOut.Count == 0) continue;
-                foreach (KeyValuePair<RecipeDef, List<ThingDef>> kv in produces)
-                {
-                    RecipeDef other = kv.Key;
-                    if (found.Contains(other) || other.ingredients == null) continue;
-                    bool needs = false;
-                    for (int i = 0; i < other.ingredients.Count && !needs; i++)
-                    {
-                        IngredientCount ing = other.ingredients[i];
-                        if (ing == null || ing.filter == null) continue;
-                        IEnumerable<ThingDef> allowed = ing.filter.AllowedThingDefs;
-                        if (allowed == null) continue;
-                        foreach (ThingDef ad in allowed)
-                        {
-                            if (myOut.Contains(ad)) { needs = true; break; }
-                        }
-                    }
-                    if (needs && found.Add(other)) q.Enqueue(other);
-                }
-            }
-            return found;
-        }
-
         /// <summary>这条订单"够了"没有 —— 按模式各算各的（无限永远不算够）。</summary>
         internal static bool CountSatisfied(CraftPlan plan)
         {
@@ -1807,59 +1717,6 @@ namespace DigitalStorage.Components
             if (plan.mode == CraftPlan.ModeTarget) return !plan.wantsWork;
             if (plan.mode == CraftPlan.ModeCount) return plan.Done;
             return false;
-        }
-
-        /// <summary>是不是在"等料"（AE2 里 extractPatternInputs 返回 null 的那种状态）。只有这类阻塞才让出台子。</summary>
-        private static bool IsStarvedForMaterials(CraftLine line)
-        {
-            if (line == null) return false;
-            string k = line.BlockKey;
-            return k == "DS_BA_Block_Material" || k == "DS_BA_NoCoreMaterial";
-        }
-
-        /// <summary>分配台子的顺序：**上游优先**（同深度沿用玩家自己的排序）。</summary>
-        private List<CraftPlan> JobOrderedPlans()
-        {
-            List<CraftPlan> order = new List<CraftPlan>(plans);
-            if (jobs == null || jobs.Count == 0 || plans.Count < 2) return order;
-
-            Dictionary<RecipeDef, int> depth = new Dictionary<RecipeDef, int>();
-            for (int i = 0; i < jobs.Count; i++)
-            {
-                CraftJob job = jobs[i];
-                if (job == null) continue;
-                for (int k = 0; k < job.steps.Count; k++)
-                {
-                    CraftJobStep s = job.steps[k];
-                    if (s == null || s.recipe == null) continue;
-                    int cur;
-                    depth.TryGetValue(s.recipe, out cur);
-                    if (s.depth > cur) depth[s.recipe] = s.depth;
-                }
-            }
-            if (depth.Count == 0) return order;
-
-            Dictionary<CraftPlan, int> index = new Dictionary<CraftPlan, int>();
-            for (int i = 0; i < plans.Count; i++) index[plans[i]] = i;
-
-            order.Sort(delegate (CraftPlan a, CraftPlan b)
-            {
-                int da = DepthOfRecipe(depth, a);
-                int db = DepthOfRecipe(depth, b);
-                if (da != db) return db - da;          // 越上游（depth 越大）越先拿台子
-                int ia, ib;
-                index.TryGetValue(a, out ia);
-                index.TryGetValue(b, out ib);
-                return ia - ib;
-            });
-            return order;
-        }
-
-        private static int DepthOfRecipe(Dictionary<RecipeDef, int> depth, CraftPlan plan)
-        {
-            if (plan == null || plan.recipe == null) return 0;
-            int d;
-            return depth.TryGetValue(plan.recipe, out d) ? d : 0;
         }
 
         // ===================================================================
@@ -2162,27 +2019,6 @@ namespace DigitalStorage.Components
         private void FlushMessages(int now)
         {
             CraftNotificationManager.TickFlush(this, now);
-        }
-
-        private static string BuildList(Dictionary<string, int> map)
-        {
-            if (map.Count == 0) return null;
-            StringBuilder sb = new StringBuilder();
-            int shown = 0;
-            foreach (KeyValuePair<string, int> kv in map)
-            {
-                if (shown >= 4)
-                {
-                    sb.Append("…");
-                    break;
-                }
-                if (shown > 0) sb.Append("、");
-                sb.Append(kv.Key);
-                sb.Append(" ×");
-                sb.Append(kv.Value);
-                shown++;
-            }
-            return sb.ToString();
         }
 
         // ===================================================================

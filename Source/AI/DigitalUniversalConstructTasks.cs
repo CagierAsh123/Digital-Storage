@@ -955,179 +955,118 @@ namespace DigitalStorage.AI
         }
     }
 
-    public sealed class DigitalTaskAdapter_PaintBuilding : DigitalTaskAdapter
+    public abstract class DigitalTaskAdapter_BuildingPaintBase : DigitalTaskAdapter
     {
         private static readonly string[] Homes = { "Construction", "Art" };
 
+        public override string[] HomeWorkTypes { get { return Homes; } }
+        public override bool TrustWorkGiver { get { return false; } }
+
+        protected abstract DesignationDef TargetDesignation { get; }
+        protected abstract string LabelKey { get; }
+        protected virtual bool RequiresDye { get { return false; } }
+        protected virtual DesignationDef ConflictingDesignation { get { return null; } }
+        protected abstract void ApplyPaint(Thing t, Map m);
+
+        public override bool CanTarget(Pawn pawn, Thing t)
+        {
+            if (t == null || t.Destroyed || !t.Spawned || t.Map == null
+                || t.def.building == null || !t.def.building.paintable || t.IsBurning())
+            {
+                return false;
+            }
+            DesignationManager dm = t.Map.designationManager;
+            if (dm.DesignationOn(t, TargetDesignation) == null
+                || dm.DesignationOn(t, DesignationDefOf.Deconstruct) != null)
+            {
+                return false;
+            }
+            if (ConflictingDesignation != null && dm.DesignationOn(t, ConflictingDesignation) != null)
+            {
+                return false;
+            }
+            return !RequiresDye || DigitalCoreMaterials.FreeCoreCountOf(t.Map, ThingDefOf.Dye, true) >= 1;
+        }
+
+        public override DigitalTask MakeTask(Thing t, CompDigitalWorker comp)
+        {
+            if (t == null)
+            {
+                return null;
+            }
+            return new DigitalTask_DirectAction(
+                comp,
+                t,
+                t.Position,
+                false,
+                60f,
+                LabelKey.Translate().ToString(),
+                (p, m) => !t.Destroyed && t.Spawned && !t.IsBurning()
+                    && m.designationManager.DesignationOn(t, TargetDesignation) != null
+                    && m.designationManager.DesignationOn(t, DesignationDefOf.Deconstruct) == null,
+                (p, m) => ApplyPaint(t, m),
+                RequiresDye ? ThingDefOf.Dye : null,
+                RequiresDye ? 1 : 0);
+        }
+    }
+
+    public sealed class DigitalTaskAdapter_PaintBuilding : DigitalTaskAdapter_BuildingPaintBase
+    {
         public override Type WorkGiverClass { get { return typeof(WorkGiver_PaintBuilding); } }
-        public override string[] HomeWorkTypes { get { return Homes; } }
-        public override bool TrustWorkGiver { get { return false; } }
+        protected override DesignationDef TargetDesignation { get { return DesignationDefOf.PaintBuilding; } }
+        protected override DesignationDef ConflictingDesignation { get { return DesignationDefOf.RemovePaintBuilding; } }
+        protected override string LabelKey { get { return "DesignatorPaint"; } }
+        protected override bool RequiresDye { get { return true; } }
 
-        public override bool CanTarget(Pawn pawn, Thing t)
+        protected override void ApplyPaint(Thing t, Map m)
         {
-            return t != null
-                && !t.Destroyed
-                && t.Spawned
-                && t.Map != null
-                && t.def.building != null
-                && t.def.building.paintable
-                && !t.IsBurning()
-                && t.Map.designationManager.DesignationOn(t, DesignationDefOf.PaintBuilding) != null
-                && t.Map.designationManager.DesignationOn(t, DesignationDefOf.Deconstruct) == null
-                && t.Map.designationManager.DesignationOn(t, DesignationDefOf.RemovePaintBuilding) == null
-                && DigitalCoreMaterials.FreeCoreCountOf(t.Map, ThingDefOf.Dye, true) >= 1;
-        }
-
-        public override DigitalTask MakeTask(Thing t, CompDigitalWorker comp)
-        {
-            if (t == null)
+            Designation des = m.designationManager.DesignationOn(t, DesignationDefOf.PaintBuilding);
+            if (des == null)
             {
-                return null;
+                return;
             }
-            return new DigitalTask_DirectAction(
-                comp,
-                t,
-                t.Position,
-                false,
-                60f,
-                "DesignatorPaint".Translate().ToString(),
-                (p, m) => !t.Destroyed && t.Spawned && !t.IsBurning()
-                    && m.designationManager.DesignationOn(t, DesignationDefOf.PaintBuilding) != null
-                    && m.designationManager.DesignationOn(t, DesignationDefOf.Deconstruct) == null,
-                (p, m) =>
-                {
-                    Designation des = m.designationManager.DesignationOn(t, DesignationDefOf.PaintBuilding);
-                    if (des != null)
-                    {
-                        Building b = t as Building;
-                        if (b != null)
-                        {
-                            b.ChangePaint(des.colorDef);
-                        }
-                        else if (des.colorDef != null)
-                        {
-                            t.SetColor(des.colorDef.color);
-                        }
-                        m.designationManager.RemoveDesignation(des);
-                    }
-                },
-                ThingDefOf.Dye,
-                1);
+            Building b = t as Building;
+            if (b != null)
+            {
+                b.ChangePaint(des.colorDef);
+            }
+            else if (des.colorDef != null)
+            {
+                t.SetColor(des.colorDef.color);
+            }
+            m.designationManager.RemoveDesignation(des);
         }
     }
 
-    public sealed class DigitalTaskAdapter_PaintFloor : DigitalTaskAdapter_CellOnly
+    public sealed class DigitalTaskAdapter_RemovePaintBuilding : DigitalTaskAdapter_BuildingPaintBase
     {
-        private static readonly string[] Homes = { "Construction", "Art" };
-
-        public override Type WorkGiverClass { get { return typeof(WorkGiver_PaintFloor); } }
-        public override string[] HomeWorkTypes { get { return Homes; } }
-
-        public override DigitalTask MakeCellTask(IntVec3 cell, Map map, Pawn pawn, WorkGiver_Scanner scanner, CompDigitalWorker comp)
-        {
-            if (map == null || !cell.InBounds(map) || (map.fogGrid != null && map.fogGrid.IsFogged(cell)))
-            {
-                return null;
-            }
-            TerrainDef terrain = map.terrainGrid.TerrainAt(cell);
-            if (terrain == null || !terrain.isPaintable)
-            {
-                return null;
-            }
-            if (map.designationManager.DesignationAt(cell, DesignationDefOf.PaintFloor) == null
-                || map.designationManager.DesignationAt(cell, DesignationDefOf.RemoveFloor) != null
-                || map.designationManager.DesignationAt(cell, DesignationDefOf.RemovePaintFloor) != null)
-            {
-                return null;
-            }
-            if (DigitalCoreMaterials.FreeCoreCountOf(map, ThingDefOf.Dye, true) < 1)
-            {
-                return null;
-            }
-            return new DigitalTask_DirectAction(
-                comp,
-                null,
-                cell,
-                true,
-                60f,
-                "DesignatorPaint".Translate().ToString(),
-                (p, m) =>
-                {
-                    TerrainDef cur = m.terrainGrid.TerrainAt(cell);
-                    return cur != null && cur.isPaintable
-                        && m.designationManager.DesignationAt(cell, DesignationDefOf.PaintFloor) != null
-                        && m.designationManager.DesignationAt(cell, DesignationDefOf.RemoveFloor) == null;
-                },
-                (p, m) =>
-                {
-                    Designation des = m.designationManager.DesignationAt(cell, DesignationDefOf.PaintFloor);
-                    if (des != null)
-                    {
-                        m.terrainGrid.SetTerrainColor(cell, des.colorDef);
-                        m.designationManager.RemoveDesignation(des);
-                    }
-                },
-                ThingDefOf.Dye,
-                1);
-        }
-    }
-
-    public sealed class DigitalTaskAdapter_RemovePaintBuilding : DigitalTaskAdapter
-    {
-        private static readonly string[] Homes = { "Construction", "Art" };
-
         public override Type WorkGiverClass { get { return typeof(WorkGiver_RemovePaintBuilding); } }
-        public override string[] HomeWorkTypes { get { return Homes; } }
-        public override bool TrustWorkGiver { get { return false; } }
+        protected override DesignationDef TargetDesignation { get { return DesignationDefOf.RemovePaintBuilding; } }
+        protected override string LabelKey { get { return "DesignatorRemovePaint"; } }
 
-        public override bool CanTarget(Pawn pawn, Thing t)
+        protected override void ApplyPaint(Thing t, Map m)
         {
-            return t != null
-                && !t.Destroyed
-                && t.Spawned
-                && t.Map != null
-                && t.def.building != null
-                && t.def.building.paintable
-                && !t.IsBurning()
-                && t.Map.designationManager.DesignationOn(t, DesignationDefOf.RemovePaintBuilding) != null
-                && t.Map.designationManager.DesignationOn(t, DesignationDefOf.Deconstruct) == null;
-        }
-
-        public override DigitalTask MakeTask(Thing t, CompDigitalWorker comp)
-        {
-            if (t == null)
+            Building b = t as Building;
+            if (b != null)
             {
-                return null;
+                b.ChangePaint(null);
             }
-            return new DigitalTask_DirectAction(
-                comp,
-                t,
-                t.Position,
-                false,
-                60f,
-                "DesignatorRemovePaint".Translate().ToString(),
-                (p, m) => !t.Destroyed && t.Spawned && !t.IsBurning()
-                    && m.designationManager.DesignationOn(t, DesignationDefOf.RemovePaintBuilding) != null
-                    && m.designationManager.DesignationOn(t, DesignationDefOf.Deconstruct) == null,
-                (p, m) =>
-                {
-                    Building b = t as Building;
-                    if (b != null)
-                    {
-                        b.ChangePaint(null);
-                    }
-                    m.designationManager.TryRemoveDesignationOn(t, DesignationDefOf.RemovePaintBuilding);
-                    GenPlace.TryPlaceThing(ThingMaker.MakeThing(ThingDefOf.Dye), t.Position, m, ThingPlaceMode.Near);
-                });
+            m.designationManager.TryRemoveDesignationOn(t, DesignationDefOf.RemovePaintBuilding);
+            GenPlace.TryPlaceThing(ThingMaker.MakeThing(ThingDefOf.Dye), t.Position, m, ThingPlaceMode.Near);
         }
     }
 
-    public sealed class DigitalTaskAdapter_RemovePaintFloor : DigitalTaskAdapter_CellOnly
+    public abstract class DigitalTaskAdapter_FloorPaintBase : DigitalTaskAdapter_CellOnly
     {
         private static readonly string[] Homes = { "Construction", "Art" };
 
-        public override Type WorkGiverClass { get { return typeof(WorkGiver_RemovePaintFloor); } }
         public override string[] HomeWorkTypes { get { return Homes; } }
+
+        protected abstract DesignationDef TargetDesignation { get; }
+        protected abstract DesignationDef ConflictingDesignation { get; }
+        protected abstract string LabelKey { get; }
+        protected virtual bool RequiresDye { get { return false; } }
+        protected abstract void ApplyFloorPaint(IntVec3 cell, Map m);
 
         public override DigitalTask MakeCellTask(IntVec3 cell, Map map, Pawn pawn, WorkGiver_Scanner scanner, CompDigitalWorker comp)
         {
@@ -1140,9 +1079,14 @@ namespace DigitalStorage.AI
             {
                 return null;
             }
-            if (map.designationManager.DesignationAt(cell, DesignationDefOf.RemovePaintFloor) == null
-                || map.designationManager.DesignationAt(cell, DesignationDefOf.PaintFloor) != null
-                || map.designationManager.DesignationAt(cell, DesignationDefOf.RemoveFloor) != null)
+            DesignationManager dm = map.designationManager;
+            if (dm.DesignationAt(cell, TargetDesignation) == null
+                || dm.DesignationAt(cell, ConflictingDesignation) != null
+                || dm.DesignationAt(cell, DesignationDefOf.RemoveFloor) != null)
+            {
+                return null;
+            }
+            if (RequiresDye && DigitalCoreMaterials.FreeCoreCountOf(map, ThingDefOf.Dye, true) < 1)
             {
                 return null;
             }
@@ -1152,21 +1096,52 @@ namespace DigitalStorage.AI
                 cell,
                 true,
                 60f,
-                "DesignatorRemovePaint".Translate().ToString(),
+                LabelKey.Translate().ToString(),
                 (p, m) =>
                 {
                     TerrainDef cur = m.terrainGrid.TerrainAt(cell);
                     return cur != null && cur.isPaintable
-                        && m.designationManager.DesignationAt(cell, DesignationDefOf.RemovePaintFloor) != null
-                        && m.designationManager.DesignationAt(cell, DesignationDefOf.PaintFloor) == null
-                        && m.designationManager.DesignationAt(cell, DesignationDefOf.RemoveFloor) == null;
+                        && m.designationManager.DesignationAt(cell, TargetDesignation) != null
+                        && m.designationManager.DesignationAt(cell, DesignationDefOf.RemoveFloor) == null
+                        && (RequiresDye || m.designationManager.DesignationAt(cell, ConflictingDesignation) == null);
                 },
-                (p, m) =>
-                {
-                    m.terrainGrid.SetTerrainColor(cell, null);
-                    m.designationManager.TryRemoveDesignation(cell, DesignationDefOf.RemovePaintFloor);
-                    GenPlace.TryPlaceThing(ThingMaker.MakeThing(ThingDefOf.Dye), cell, m, ThingPlaceMode.Near);
-                });
+                (p, m) => ApplyFloorPaint(cell, m),
+                RequiresDye ? ThingDefOf.Dye : null,
+                RequiresDye ? 1 : 0);
+        }
+    }
+
+    public sealed class DigitalTaskAdapter_PaintFloor : DigitalTaskAdapter_FloorPaintBase
+    {
+        public override Type WorkGiverClass { get { return typeof(WorkGiver_PaintFloor); } }
+        protected override DesignationDef TargetDesignation { get { return DesignationDefOf.PaintFloor; } }
+        protected override DesignationDef ConflictingDesignation { get { return DesignationDefOf.RemovePaintFloor; } }
+        protected override string LabelKey { get { return "DesignatorPaint"; } }
+        protected override bool RequiresDye { get { return true; } }
+
+        protected override void ApplyFloorPaint(IntVec3 cell, Map m)
+        {
+            Designation des = m.designationManager.DesignationAt(cell, DesignationDefOf.PaintFloor);
+            if (des != null)
+            {
+                m.terrainGrid.SetTerrainColor(cell, des.colorDef);
+                m.designationManager.RemoveDesignation(des);
+            }
+        }
+    }
+
+    public sealed class DigitalTaskAdapter_RemovePaintFloor : DigitalTaskAdapter_FloorPaintBase
+    {
+        public override Type WorkGiverClass { get { return typeof(WorkGiver_RemovePaintFloor); } }
+        protected override DesignationDef TargetDesignation { get { return DesignationDefOf.RemovePaintFloor; } }
+        protected override DesignationDef ConflictingDesignation { get { return DesignationDefOf.PaintFloor; } }
+        protected override string LabelKey { get { return "DesignatorRemovePaint"; } }
+
+        protected override void ApplyFloorPaint(IntVec3 cell, Map m)
+        {
+            m.terrainGrid.SetTerrainColor(cell, null);
+            m.designationManager.TryRemoveDesignation(cell, DesignationDefOf.RemovePaintFloor);
+            GenPlace.TryPlaceThing(ThingMaker.MakeThing(ThingDefOf.Dye), cell, m, ThingPlaceMode.Near);
         }
     }
 
