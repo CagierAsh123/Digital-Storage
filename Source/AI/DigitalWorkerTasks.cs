@@ -749,6 +749,18 @@ namespace DigitalStorage.AI
             get { return target as Frame; }
         }
 
+        public override void Claim(Map map, CompDigitalWorker me)
+        {
+            base.Claim(map, me);
+            CrossProxyMaterialLease.AcquireForConstruct(this, map);
+        }
+
+        public override void Release(Map map, CompDigitalWorker me)
+        {
+            base.Release(map, me);
+            CrossProxyMaterialLease.Release(this, true);
+        }
+
         public override bool StillValid(Pawn pawn, Map map)
         {
             if (target == null || target.Destroyed || !target.Spawned || map == null || pawn == null) return false;
@@ -765,8 +777,8 @@ namespace DigitalStorage.AI
                 {
                     Thing blocker = GenConstruct.FirstBlockingThing(bp, pawn);
                     if (blocker != null && !(blocker is Plant)) return false;
-                    // 准入前预检核心可用材料（含跨图 + 尊重 CraftIngredientClaims），避免缺料蓝图反复认领→放弃抖动
-                    return DigitalCoreMaterials.HasFreeMaterialsInCores(map, bp.TotalMaterialCost(), true);
+                    // 准入前预检核心可用材料（含跨图 + 尊重 CraftIngredientClaims 与跨代理 NAV 租约）
+                    return DigitalCoreMaterials.HasFreeMaterialsInCores(map, bp.TotalMaterialCost(), true, this);
                 }
                 return true;
             }
@@ -785,7 +797,7 @@ namespace DigitalStorage.AI
                     if (GenConstruct.FirstBlockingThing(f, pawn) != null) return false;
                     if (!f.IsCompleted())
                     {
-                        return DigitalCoreMaterials.HasFreeMaterialsForFrame(map, f, true);
+                        return DigitalCoreMaterials.HasFreeMaterialsForFrame(map, f, true, this);
                     }
                 }
                 return true;
@@ -839,6 +851,7 @@ namespace DigitalStorage.AI
                 // "there is an under terrain there" 被拒，而框那时已经 Destroy（框 / 料 / 工全丢）。
                 if (DSConstructionDelivery.RemoveExistingFloorFirstIfNeeded(bp, map)) return;
 
+                CrossProxyMaterialLease.Release(this, false);
                 if (!TrySupplyFromCores(pawn, map, bp))
                 {
                     // 核心凑不齐 ⇒ 让路给原版搬运工（只放弃这一件，别动别的活）
@@ -853,6 +866,7 @@ namespace DigitalStorage.AI
 
             if (!f.IsCompleted())
             {
+                CrossProxyMaterialLease.Release(this, false);
                 ThingOwner dest = ThingOwnerUtility.TryGetInnerInteractableThingOwner(f);
                 List<ThingDefCountClass> costList = f.TotalMaterialCost();
                 if (dest != null && costList != null)
@@ -1039,7 +1053,7 @@ namespace DigitalStorage.AI
         [ThreadStatic]
         private static List<Building_StorageCore> tmpCores;
 
-        public static int FreeCoreCountOf(Map map, ThingDef def, bool includeRemote)
+        public static int FreeCoreCountOf(Map map, ThingDef def, bool includeRemote, object leaseOwner = null)
         {
             if (map == null || def == null) return 0;
             if (tmpCores == null) tmpCores = new List<Building_StorageCore>(8);
@@ -1052,17 +1066,27 @@ namespace DigitalStorage.AI
                 total += CoreInventoryIndex.CountFreeInCore(core, def, null);
             }
             tmpCores.Clear();
+            int navReserved = CrossProxyMaterialLease.ReservedCount(map, def);
+            if (navReserved > 0)
+            {
+                int ownLease = leaseOwner != null ? CrossProxyMaterialLease.OwnedBy(leaseOwner, map, def) : 0;
+                int otherReserved = navReserved - ownLease;
+                if (otherReserved > 0)
+                {
+                    total = Math.Max(0, total - otherReserved);
+                }
+            }
             return total;
         }
 
-        public static bool HasFreeMaterialsInCores(Map map, List<ThingDefCountClass> costList, bool includeRemote)
+        public static bool HasFreeMaterialsInCores(Map map, List<ThingDefCountClass> costList, bool includeRemote, object leaseOwner = null)
         {
             if (costList == null || costList.Count == 0) return true;
             if (costList.Count == 1)
             {
                 ThingDefCountClass c0 = costList[0];
                 if (c0 == null || c0.thingDef == null || c0.count <= 0) return true;
-                return FreeCoreCountOf(map, c0.thingDef, includeRemote) >= c0.count;
+                return FreeCoreCountOf(map, c0.thingDef, includeRemote, leaseOwner) >= c0.count;
             }
 
             Dictionary<ThingDef, int> needed = new Dictionary<ThingDef, int>(costList.Count);
@@ -1076,12 +1100,12 @@ namespace DigitalStorage.AI
             }
             foreach (KeyValuePair<ThingDef, int> kv in needed)
             {
-                if (FreeCoreCountOf(map, kv.Key, includeRemote) < kv.Value) return false;
+                if (FreeCoreCountOf(map, kv.Key, includeRemote, leaseOwner) < kv.Value) return false;
             }
             return true;
         }
 
-        public static bool HasFreeMaterialsForFrame(Map map, Frame frame, bool includeRemote)
+        public static bool HasFreeMaterialsForFrame(Map map, Frame frame, bool includeRemote, object leaseOwner = null)
         {
             if (map == null || frame == null || frame.Destroyed) return false;
             List<ThingDefCountClass> costList = frame.TotalMaterialCost();
@@ -1091,7 +1115,7 @@ namespace DigitalStorage.AI
                 ThingDefCountClass c = costList[i];
                 if (c == null || c.thingDef == null || c.count <= 0) continue;
                 int missing = frame.ThingCountNeeded(c.thingDef);
-                if (missing > 0 && FreeCoreCountOf(map, c.thingDef, includeRemote) < missing) return false;
+                if (missing > 0 && FreeCoreCountOf(map, c.thingDef, includeRemote, leaseOwner) < missing) return false;
             }
             return true;
         }

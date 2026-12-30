@@ -241,6 +241,7 @@
     <Compile Include="AI\CraftPVScheduler.cs" />
     <Compile Include="AI\CraftNotificationManager.cs" />
     <Compile Include="AI\DigitalUniversalConstructTasks.cs" />
+    <Compile Include="AI\DigitalWorkerSchedulingKernel.cs" />
     <Compile Include="Compatibility\SoftCompatAdapters.cs" />
     <Compile Include="HarmonyPatches\Patch_UniversalStorageEngine.cs" />
     <Compile Include="HarmonyPatches\Patch_CraftBenchEvents.cs" />

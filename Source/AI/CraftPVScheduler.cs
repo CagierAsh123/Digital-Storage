@@ -21,9 +21,12 @@ namespace DigitalStorage.AI
     /// </summary>
     internal static class CraftPVScheduler
     {
-        private const int MaterialBackoffTicks = 120;
+        private const int MaterialBackoffBaseTicks = 60;
+        private const int MaterialBackoffMaxTicks = 960;
         private const int TransientBackoffTicks = 30;
+        private const int TransientBackoffMaxTicks = 240;
         private const int NoBenchBackoffTicks = 60;
+        private const int NoBenchBackoffMaxTicks = 480;
 
         internal sealed class BenchLease
         {
@@ -36,12 +39,14 @@ namespace DigitalStorage.AI
         {
             public string LastBlockKey;
             public int NextProbeTick;
+            public int FailStreak;
             public long LastRunSeq;
 
             public void ClearBlock()
             {
                 LastBlockKey = null;
                 NextProbeTick = 0;
+                FailStreak = 0;
             }
 
             public void SetBlock(string blockKey, int nextProbeTick)
@@ -50,9 +55,20 @@ namespace DigitalStorage.AI
                 NextProbeTick = nextProbeTick;
             }
 
+            public void SetBlockBEB(string blockKey, int now, int baseTicks, int maxTicks, int jitterSeed)
+            {
+                int shift = FailStreak < 0 ? 0 : (FailStreak > 4 ? 4 : FailStreak);
+                int delay = Math.Min(maxTicks, baseTicks << shift);
+                int jitter = ((jitterSeed ^ (FailStreak * 31)) & 0x7FFFFFFF) % 19;
+                FailStreak = Math.Min(FailStreak + 1, 6);
+                LastBlockKey = blockKey;
+                NextProbeTick = now + delay + jitter;
+            }
+
             public void Wake()
             {
                 NextProbeTick = 0;
+                FailStreak = 0;
             }
         }
 
@@ -434,6 +450,71 @@ namespace DigitalStorage.AI
                 proxies.Remove(TmpDeadProxies[i]);
             }
             TmpDeadProxies.Clear();
+        }
+
+        public static void NotifyCoreItemAdded(Map map, ThingDef addedDef)
+        {
+            HashSet<CompBillAutomation> proxies;
+            if (map == null || addedDef == null || !ProxiesByMap.TryGetValue(map, out proxies) || proxies.Count == 0)
+            {
+                return;
+            }
+            int now = (Find.TickManager != null) ? Find.TickManager.TicksGame : 0;
+            foreach (CompBillAutomation proxy in proxies)
+            {
+                Thing parent = (proxy != null) ? proxy.parent : null;
+                if (parent == null || parent.Destroyed || !parent.Spawned || parent.Map != map)
+                {
+                    continue;
+                }
+                List<CraftPlan> plans = proxy.PlansInternal;
+                if (plans == null)
+                {
+                    continue;
+                }
+                for (int i = 0; i < plans.Count; i++)
+                {
+                    CraftPlan plan = plans[i];
+                    PlanState st;
+                    if (plan == null || !PlanStates.TryGetValue(plan, out st) || st.NextProbeTick <= now)
+                    {
+                        continue;
+                    }
+                    if (plan.recipe != null && RecipeAcceptsDef(plan.recipe, addedDef))
+                    {
+                        st.Wake();
+                    }
+                }
+            }
+        }
+
+        private static bool RecipeAcceptsDef(RecipeDef recipe, ThingDef def)
+        {
+            List<IngredientCount> ings = (recipe != null) ? recipe.ingredients : null;
+            if (ings == null || ings.Count == 0)
+            {
+                return false;
+            }
+            for (int i = 0; i < ings.Count; i++)
+            {
+                IngredientCount ing = ings[i];
+                if (ing == null)
+                {
+                    continue;
+                }
+                if (ing.IsFixedIngredient)
+                {
+                    if (ing.FixedIngredient == def)
+                    {
+                        return true;
+                    }
+                }
+                else if (ing.filter != null && ing.filter.Allows(def))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private static bool RecipeUsesAnyProduct(RecipeDef recipe, List<ThingDefCountClass> products)
@@ -924,19 +1005,20 @@ namespace DigitalStorage.AI
                     }
                 }
 
+                int jitterSeed = (comp.parent != null ? comp.parent.thingIDNumber : 0) ^ (recipe.shortHash * 17);
                 if (candidateBenches.Count == 0)
                 {
                     if (totalForRecipe == 0)
                     {
-                        state.SetBlock("DS_BA_NoBench", now + NoBenchBackoffTicks);
+                        state.SetBlockBEB("DS_BA_NoBench", now, NoBenchBackoffTicks, NoBenchBackoffMaxTicks, jitterSeed);
                     }
                     else if (usableForRecipe == 0)
                     {
-                        state.SetBlock("DS_BA_BenchOff", now + NoBenchBackoffTicks);
+                        state.SetBlockBEB("DS_BA_BenchOff", now, NoBenchBackoffTicks, NoBenchBackoffMaxTicks, jitterSeed);
                     }
                     else if (colonistBusy > 0 && proxyBusy == 0)
                     {
-                        state.SetBlock("DS_BA_BenchBusy", now + TransientBackoffTicks);
+                        state.SetBlockBEB("DS_BA_BenchBusy", now, TransientBackoffTicks, TransientBackoffMaxTicks, jitterSeed);
                     }
                     else
                     {
@@ -944,7 +1026,7 @@ namespace DigitalStorage.AI
                         // Keep LastBlockKey cleared so UI shows "waiting for busy bench" instead of false error.
                         // Back off for TransientBackoffTicks; VBench() immediately wakes this plan on the exact tick a bench finishes.
                         state.LastBlockKey = null;
-                        state.NextProbeTick = now + TransientBackoffTicks;
+                        state.NextProbeTick = now + TransientBackoffTicks + ((jitterSeed & 0x7FFFFFFF) % 11);
                     }
                     continue;
                 }
@@ -1012,15 +1094,22 @@ namespace DigitalStorage.AI
                     }
 
                     // Recipe/material/skill/research/claimed block: no other bench will fix this right now.
-                    int backoff = IsMaterialBlock(blockKey) ? MaterialBackoffTicks : TransientBackoffTicks;
-                    state.SetBlock(string.IsNullOrEmpty(blockKey) ? "DS_BA_NoBill" : blockKey, now + backoff);
+                    string resolvedKey = string.IsNullOrEmpty(blockKey) ? "DS_BA_NoBill" : blockKey;
+                    if (IsMaterialBlock(blockKey))
+                    {
+                        state.SetBlockBEB(resolvedKey, now, MaterialBackoffBaseTicks, MaterialBackoffMaxTicks, jitterSeed);
+                    }
+                    else
+                    {
+                        state.SetBlockBEB(resolvedKey, now, TransientBackoffTicks, TransientBackoffMaxTicks, jitterSeed);
+                    }
                     lastBenchSpecificBlock = null;
                     break;
                 }
 
                 if (!string.IsNullOrEmpty(lastBenchSpecificBlock) && lines.Count == 0)
                 {
-                    state.SetBlock(lastBenchSpecificBlock, now + TransientBackoffTicks);
+                    state.SetBlockBEB(lastBenchSpecificBlock, now, TransientBackoffTicks, TransientBackoffMaxTicks, jitterSeed);
                 }
             }
 

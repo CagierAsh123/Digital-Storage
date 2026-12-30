@@ -701,12 +701,17 @@ namespace DigitalStorage.AI
         {
             if (isCell) DigitalWorkerClaims.TryClaimCell(map, cell, me);
             if (target != null) DigitalWorkerClaims.TryClaim(map, target, me);
+            if (consumableDef != null && consumableCount > 0)
+            {
+                CrossProxyMaterialLease.Acquire(this, map, consumableDef, consumableCount);
+            }
         }
 
         public override void Release(Map map, CompDigitalWorker me)
         {
             if (isCell) DigitalWorkerClaims.ReleaseCell(map, cell, me);
             if (target != null) DigitalWorkerClaims.Release(map, target, me);
+            CrossProxyMaterialLease.Release(this, true);
         }
 
         public override bool StillValid(Pawn pawn, Map map)
@@ -717,7 +722,7 @@ namespace DigitalStorage.AI
             }
             if (consumableDef != null && consumableCount > 0)
             {
-                if (DigitalCoreMaterials.FreeCoreCountOf(map, consumableDef, true) < consumableCount)
+                if (DigitalCoreMaterials.FreeCoreCountOf(map, consumableDef, true, this) < consumableCount)
                 {
                     return false;
                 }
@@ -751,6 +756,7 @@ namespace DigitalStorage.AI
             }
             if (consumableDef != null && consumableCount > 0)
             {
+                CrossProxyMaterialLease.Release(this, false);
                 if (!DigitalCoreMaterials.TryConsumeFreeFromCores(map, consumableDef, consumableCount, true))
                 {
                     Abort = true;

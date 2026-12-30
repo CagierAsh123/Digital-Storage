@@ -339,9 +339,13 @@ namespace DigitalStorage.Components
             if (hitInSerial.Contains(giver)) return;
             int prev;
             backoffTicks.TryGetValue(giver, out prev);
-            int nextBackoff = prev <= 0 ? 30 : Math.Min(240, prev * 2);
+            // P0-2: CSMA/CD Truncated Binary Exponential Backoff (30 -> 60 -> 120 -> 240 -> 480) + 确定性相位抖动
+            int nextBackoff = prev <= 0 ? 30 : Math.Min(480, prev * 2);
+            int compId = parent != null ? parent.thingIDNumber : 0;
+            int giverHash = (giver != null && giver.def != null) ? giver.def.shortHash : 0;
+            int jitter = ((giverHash ^ compId) & 0x7FFFFFFF) % 17;
             backoffTicks[giver] = nextBackoff;
-            nextEligibleTick[giver] = now + nextBackoff;
+            nextEligibleTick[giver] = now + nextBackoff + jitter;
         }
 
         private void ResetSchedulerState()
@@ -473,6 +477,25 @@ namespace DigitalStorage.Components
             EnsureSerialAndWake(map);
             int now = Find.TickManager.TicksGame;
 
+            // P1-2: epoll 热路径 —— 优先 O(1) 弹出事件驱动就绪队列中的目标，避免每次扫描都物化全表
+            DigitalWorkerEventIndex.ThingReadyQueue hotQueue = DigitalWorkerEventIndex.GetThingQueue(map, scanner, adapter);
+            if (hotQueue != null && hotQueue.Count > 0)
+            {
+                int popped = 0;
+                Thing hotItem;
+                while (popped < DigitalWorkerEventIndex.HotPopLimit && scanBudget > 0 && hotQueue.TryDequeue(out hotItem))
+                {
+                    popped++;
+                    scanBudget--;
+                    if (TryAdmitThing(map, w, workType, giver, scanner, adapter, hotItem))
+                    {
+                        OnGiverHit(giver);
+                        return true;
+                    }
+                }
+                if (scanBudget <= 0) return false;
+            }
+
             List<Thing> set = GetCandidates(map, w, scanner, adapter);
             if (set == null || set.Count == 0)
             {
@@ -488,41 +511,12 @@ namespace DigitalStorage.Components
             for (; i < set.Count; i++)
             {
                 if (--scanBudget < 0 || ++seen > MaxIterate) break;
-                Thing t = set[i];
-                if (t == null || t.Destroyed || !t.Spawned || t.IsForbidden(w)) continue;
-
-                // 不抢别的代理或玩家殖民者已认领/预约的目标
-                if (DigitalWorkerClaims.OwnerOf(map, t) != null) continue;
-                if (DigitalWorkerClaims.IsReservedByPlayerColonist(map, t)) continue;
-                if (!adapter.CanTarget(w, t)) continue;
-
-                if (adapter.TrustWorkGiver)
+                if (TryAdmitThing(map, w, workType, giver, scanner, adapter, set[i]))
                 {
-                    bool hasJob;
-                    try
-                    {
-                        Performance.DevDrawProfiler.Bump("试岗", 1);   // HasJobOnThing 调用次数
-                        hasJob = scanner.HasJobOnThing(w, t, false);
-                    }
-                    catch (Exception e)
-                    {
-                        Log.ErrorOnce("[DigitalStorage] 问 WorkGiver 时出错：" + giver.def.defName + " → " + e,
-                            giver.def.shortHash * 31 + 9923);
-                        hasJob = false;
-                    }
-                    if (!hasJob) continue;
+                    thingCursors[giver] = i + 1;
+                    OnGiverHit(giver);
+                    return true;
                 }
-
-                DigitalTask candidate = adapter.MakeTask(t, this);
-                if (candidate == null) continue;
-                candidate.workType = workType;
-                if (!candidate.StillValid(w, map)) continue;
-
-                candidate.Claim(map, this);
-                works.Add(new ActiveWork { task = candidate, map = map });
-                thingCursors[giver] = i + 1;
-                OnGiverHit(giver);
-                return true;
             }
 
             if (i >= set.Count)
@@ -541,14 +535,75 @@ namespace DigitalStorage.Components
             return false;
         }
 
+        private bool TryAdmitThing(
+            Map map,
+            Pawn w,
+            WorkTypeDef workType,
+            WorkGiver giver,
+            WorkGiver_Scanner scanner,
+            DigitalTaskAdapter adapter,
+            Thing t)
+        {
+            if (t == null || t.Destroyed || !t.Spawned || t.IsForbidden(w)) return false;
+
+            // 不抢别的代理或玩家殖民者已认领/预约的目标
+            if (DigitalWorkerClaims.OwnerOf(map, t) != null) return false;
+            if (DigitalWorkerClaims.IsReservedByPlayerColonist(map, t)) return false;
+            if (!adapter.CanTarget(w, t)) return false;
+
+            if (adapter.TrustWorkGiver)
+            {
+                bool hasJob;
+                try
+                {
+                    Performance.DevDrawProfiler.Bump("试岗", 1);   // HasJobOnThing 调用次数
+                    hasJob = scanner.HasJobOnThing(w, t, false);
+                }
+                catch (Exception e)
+                {
+                    Log.ErrorOnce("[DigitalStorage] 问 WorkGiver 时出错：" + giver.def.defName + " → " + e,
+                        giver.def.shortHash * 31 + 9923);
+                    hasJob = false;
+                }
+                if (!hasJob) return false;
+            }
+
+            DigitalTask candidate = adapter.MakeTask(t, this);
+            if (candidate == null) return false;
+            candidate.workType = workType;
+            if (!candidate.StillValid(w, map)) return false;
+
+            candidate.Claim(map, this);
+            works.Add(new ActiveWork { task = candidate, map = map });
+            return true;
+        }
+
         /// <summary>
         /// <b>格子型找活</b>（原版 scanCells 型 <c>WorkGiver</c>）。
-        /// 维护单轮扫描内的 O(N) 游标、零分配植物快速剪枝、让位殖民者预约以及空 giver 退避。
+        /// 结合 epoll 就绪队列、16x16 空间脏块位图剪枝、单轮 O(N) 游标、零分配植物快速剪枝以及空 giver BEB 退避。
         /// </summary>
         private bool TryScanGiverCells(Map map, Pawn w, WorkTypeDef workType, WorkGiver_Scanner scanner, DigitalTaskAdapter adapter)
         {
             EnsureSerialAndWake(map);
             int now = Find.TickManager.TicksGame;
+
+            bool isHarvest = adapter is DigitalTaskAdapter_GrowerHarvest;
+            bool isSow = adapter is DigitalTaskAdapter_GrowerSow;
+
+            // P2-1: 16x16 空间脏块位图 —— 全图干净时 O(1) 短路
+            int refreshTicks = (isHarvest || isSow)
+                ? DigitalWorkerEventIndex.GrowerRefreshTicks
+                : DigitalWorkerEventIndex.DefaultRefreshTicks;
+            DigitalWorkerEventIndex.SpatialChunkBitmap bitmap = DigitalWorkerEventIndex.GetChunkBitmap(map, scanner, now);
+            if (bitmap != null)
+            {
+                bitmap.EnsureFresh(now, refreshTicks);
+                if (!bitmap.HasAnyDirtyBits())
+                {
+                    OnGiverExhausted(scanner, now);
+                    return false;
+                }
+            }
 
             List<IntVec3> cells = GetCandidateCells(map, w, scanner, adapter);
             if (cells == null || cells.Count == 0)
@@ -560,19 +615,26 @@ namespace DigitalStorage.Components
             int startIdx;
             cellCursors.TryGetValue(scanner, out startIdx);
             if (startIdx < 0 || startIdx >= cells.Count) startIdx = 0;
+            if (startIdx == 0 && bitmap != null)
+            {
+                bitmap.BeginFullSweep(this);
+            }
+
             int seen = 0;
             int i = startIdx;
 
-            bool isHarvest = adapter is DigitalTaskAdapter_GrowerHarvest;
-            bool isSow = adapter is DigitalTaskAdapter_GrowerSow;
-
             for (; i < cells.Count; i++)
             {
+                IntVec3 c = cells[i];
+                if (bitmap != null && !bitmap.IsCellDirty(c)) continue;
                 if (--scanBudget < 0 || ++seen > MaxIterate) break;
 
-                IntVec3 c = cells[i];
                 if (!c.IsValid || !c.InBounds(map)) continue;
-                if (DigitalWorkerClaims.CellOwnerOf(map, c) != null) continue;
+                if (DigitalWorkerClaims.CellOwnerOf(map, c) != null)
+                {
+                    if (bitmap != null) bitmap.RecordSweepHit(this, c);
+                    continue;
+                }
 
                 // P0-#2: O(1) 零分配植物快筛，跳过明显无需调用 WorkGiver_Grower 的格子
                 if (isHarvest)
@@ -588,10 +650,15 @@ namespace DigitalStorage.Components
                     if (existing != null && !existing.Destroyed && existing.def == wanted && !existing.Blighted) continue;
                 }
 
-                if (DigitalWorkerClaims.IsReservedByPlayerColonist(map, c)) continue;
+                if (DigitalWorkerClaims.IsReservedByPlayerColonist(map, c))
+                {
+                    if (bitmap != null) bitmap.RecordSweepHit(this, c);
+                    continue;
+                }
 
                 DigitalTask candidate = adapter.MakeCellTask(c, map, w, scanner, this);
                 if (candidate == null) continue;
+                if (bitmap != null) bitmap.RecordSweepHit(this, c);
                 candidate.workType = workType;
                 if (!candidate.StillValid(w, map)) continue;
 
@@ -605,6 +672,7 @@ namespace DigitalStorage.Components
             if (i >= cells.Count)
             {
                 cellCursors[scanner] = 0;
+                if (bitmap != null) bitmap.CommitFullSweep(this);
                 if (startIdx == 0)
                 {
                     OnGiverExhausted(scanner, now);
@@ -693,12 +761,17 @@ namespace DigitalStorage.Components
             return list;
         }
 
-        /// <summary>放手一件活（清它那份认领 + 收掉它的表现件）。</summary>
+        /// <summary>放手一件活（清它那份认领 + 归还跨代理材料租约 + 标脏空间块 + 收掉它的表现件）。</summary>
         private void ReleaseWorkAt(int i)
         {
             ActiveWork aw = works[i];
             works.RemoveAt(i);
             aw.task.Release(aw.map, this);   // Thing 型 = 放目标物；格子型 = 放格子（任务自己决定）
+            CrossProxyMaterialLease.Release(aw.task, true);
+            if (aw.map != null && aw.task.TargetCell.IsValid)
+            {
+                DigitalWorkerEventIndex.MarkCellDirty(aw.map, aw.task.TargetCell, aw.task is DigitalTask_AffectRoof ? 1 : 0);
+            }
             aw.task.Cleanup();
             CleanupVisual(aw);
         }

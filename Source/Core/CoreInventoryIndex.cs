@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using DigitalStorage.AI;
 using DigitalStorage.Components;
 using HarmonyLib;
 using RimWorld;
@@ -69,6 +70,70 @@ namespace DigitalStorage.Core
                 }
                 Dirty = false;
             }
+            public void AddIncremental(Thing t)
+            {
+                if (Dirty)
+                {
+                    return;
+                }
+                if (t == null || t.Destroyed || t.def == null)
+                {
+                    Dirty = true;
+                    return;
+                }
+                List<Thing> bucket;
+                if (!ByDef.TryGetValue(t.def, out bucket))
+                {
+                    int poolLast = BucketPool.Count - 1;
+                    if (poolLast >= 0)
+                    {
+                        bucket = BucketPool[poolLast];
+                        BucketPool.RemoveAt(poolLast);
+                    }
+                    else
+                    {
+                        bucket = new List<Thing>(4);
+                    }
+                    ByDef[t.def] = bucket;
+                }
+                bucket.Add(t);
+                IndexedCount++;
+            }
+
+            public void RemoveIncremental(Thing t)
+            {
+                if (Dirty)
+                {
+                    return;
+                }
+                if (t == null || t.def == null)
+                {
+                    Dirty = true;
+                    return;
+                }
+                List<Thing> bucket;
+                if (ByDef.TryGetValue(t.def, out bucket))
+                {
+                    int idx = bucket.IndexOf(t);
+                    if (idx >= 0)
+                    {
+                        int last = bucket.Count - 1;
+                        if (idx != last)
+                        {
+                            bucket[idx] = bucket[last];
+                        }
+                        bucket.RemoveAt(last);
+                        if (bucket.Count == 0)
+                        {
+                            ByDef.Remove(t.def);
+                            BucketPool.Add(bucket);
+                        }
+                        IndexedCount--;
+                        return;
+                    }
+                }
+                Dirty = true;
+            }
         }
 
         private static readonly ConditionalWeakTable<ThingOwner, ContainerIndex> Indices =
@@ -81,6 +146,118 @@ namespace DigitalStorage.Core
             {
                 idx.Dirty = true;
             }
+        }
+
+        public static void OnThingAdded(ThingOwner owner, Thing item)
+        {
+            if (owner == null)
+            {
+                return;
+            }
+            ContainerIndex idx;
+            if (Indices.TryGetValue(owner, out idx) && !idx.Dirty)
+            {
+                idx.AddIncremental(item);
+            }
+            Building_StorageCore core = owner.Owner as Building_StorageCore;
+            if (item != null && item.def != null && core != null && core.Spawned && core.Map != null)
+            {
+                NotifyMaterialArrived(core.Map, item.def);
+            }
+        }
+
+        public static void OnThingRemoved(ThingOwner owner, Thing item)
+        {
+            if (owner == null)
+            {
+                return;
+            }
+            ContainerIndex idx;
+            if (Indices.TryGetValue(owner, out idx) && !idx.Dirty)
+            {
+                idx.RemoveIncremental(item);
+            }
+        }
+
+        public static void NotifyMaterialArrived(Map map, ThingDef def)
+        {
+            if (map == null || def == null)
+            {
+                return;
+            }
+            CraftPVScheduler.NotifyCoreItemAdded(map, def);
+            DigitalWorkerEventIndex.NotifyMaterialArrived(map, def);
+        }
+
+        /// <summary>
+        /// P1-1: 利用倒排索引 O(1) 尝试合并到同 ThingDef 未满堆，替代原版 ThingOwner.TryAdd 对全核数千堆的线性扫描。
+        /// </summary>
+        public static int TryMergeIntoExistingStacks(Building_StorageCore core, Thing item, int maxCount)
+        {
+            if (core == null || item == null || item.Destroyed || item.def == null || maxCount <= 0)
+            {
+                return 0;
+            }
+            int stackLimit = item.def.stackLimit;
+            if (stackLimit <= 1)
+            {
+                return 0;
+            }
+
+            List<Thing> stacks = GetStacksOfDef(core, item.def);
+            if (stacks == null || stacks.Count == 0)
+            {
+                return 0;
+            }
+
+            ThingOwner held = core.GetDirectlyHeldThings();
+            int remaining = Math.Min(maxCount, item.stackCount);
+            int absorbed = 0;
+
+            for (int i = 0; i < stacks.Count && remaining > 0; i++)
+            {
+                Thing existing = stacks[i];
+                if (existing == null || existing.Destroyed || ReferenceEquals(existing, item) || existing.holdingOwner != held)
+                {
+                    continue;
+                }
+                int room = stackLimit - existing.stackCount;
+                if (room <= 0 || !existing.CanStackWith(item))
+                {
+                    continue;
+                }
+
+                int take = Math.Min(remaining, room);
+                bool wholeStack = take >= item.stackCount;
+                Thing source = wholeStack ? item : item.SplitOff(take);
+                if (source == null) break;
+                int before = existing.stackCount;
+                bool ok = existing.TryAbsorbStack(source, true);
+                int delta = existing.stackCount - before;
+                if (delta > 0)
+                {
+                    absorbed += delta;
+                    remaining -= delta;
+                }
+                if (wholeStack)
+                {
+                    if (ok) break;
+                }
+                else if (!ok)
+                {
+                    if (!source.Destroyed && source.stackCount > 0)
+                    {
+                        item.TryAbsorbStack(source, false);
+                    }
+                    break;
+                }
+            }
+
+            if (absorbed > 0 && core.Spawned && core.Map != null)
+            {
+                NotifyMaterialArrived(core.Map, item.def);
+            }
+            return absorbed;
         }
 
         public static Dictionary<ThingDef, List<Thing>> GetByDefMap(Building_StorageCore core)
@@ -137,6 +314,30 @@ namespace DigitalStorage.Core
             return total;
         }
 
+        public static int CountFreeOnMap(Map map, ThingDef def)
+        {
+            List<IHaulSource> sources = (map != null && map.haulDestinationManager != null)
+                ? map.haulDestinationManager.AllHaulSourcesListForReading
+                : null;
+            if (def == null || sources == null) return 0;
+            int total = 0;
+            for (int s = 0; s < sources.Count; s++)
+            {
+                Building_StorageCore core = sources[s] as Building_StorageCore;
+                if (core == null || !core.HaulSourceEnabled || !core.Spawned || core.Destroyed) continue;
+                List<Thing> stacks = GetStacksOfDef(core, def);
+                for (int i = 0; i < stacks.Count; i++)
+                {
+                    Thing t = stacks[i];
+                    if (t != null && !t.Destroyed && t.stackCount > 0 && t.ParentHolder == core)
+                    {
+                        total += CraftIngredientClaims.FreeAmountOf(t);
+                    }
+                }
+            }
+            return total;
+        }
+
         public static int CountFreeInCore(Building_StorageCore core, ThingDef def, Pawn pawn)
         {
             if (core == null || def == null)
@@ -175,11 +376,11 @@ namespace DigitalStorage.Core
     [HarmonyPatch(typeof(ThingOwner<Thing>), "NotifyAdded")]
     internal static class Patch_CoreIndex_NotifyAdded
     {
-        private static void Postfix(ThingOwner<Thing> __instance)
+        private static void Postfix(ThingOwner<Thing> __instance, Thing __0)
         {
             if (__instance is CoreStorageContainer)
             {
-                CoreInventoryIndex.MarkDirty(__instance);
+                CoreInventoryIndex.OnThingAdded(__instance, __0);
             }
         }
     }
@@ -187,11 +388,11 @@ namespace DigitalStorage.Core
     [HarmonyPatch(typeof(ThingOwner<Thing>), "NotifyRemoved")]
     internal static class Patch_CoreIndex_NotifyRemoved
     {
-        private static void Postfix(ThingOwner<Thing> __instance)
+        private static void Postfix(ThingOwner<Thing> __instance, Thing __0)
         {
             if (__instance is CoreStorageContainer)
             {
-                CoreInventoryIndex.MarkDirty(__instance);
+                CoreInventoryIndex.OnThingRemoved(__instance, __0);
             }
         }
     }

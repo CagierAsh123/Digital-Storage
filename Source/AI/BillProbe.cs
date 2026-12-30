@@ -707,6 +707,18 @@ namespace DigitalStorage.AI
         {
             blocked = false;
 
+            // P2-2: CSMA/CA NAV —— 尊重同图建造/超凡代理当前持有的材料租约，避免跨代理双订抢料抖动
+            int navReserved = CrossProxyMaterialLease.ReservedCount(map, def);
+            if (navReserved > 0)
+            {
+                int totalFreeOnMap = CoreInventoryIndex.CountFreeOnMap(map, def);
+                if (totalFreeOnMap - navReserved < need)
+                {
+                    if (totalFreeOnMap >= need) blocked = true;
+                    return false;
+                }
+            }
+
             if (preferred != null && def != null && preferred.def == def && !preferred.Destroyed)
             {
                 int free = CraftIngredientClaims.FreeAmountOf(preferred);

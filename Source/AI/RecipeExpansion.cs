@@ -355,6 +355,11 @@ namespace DigitalStorage.AI
                 }
                 ctx.stacks[def] = list;
             }
+            int navReserved = CrossProxyMaterialLease.ReservedCount(ctx.map, def);
+            if (navReserved > 0)
+            {
+                totalFree = Math.Max(0, totalFree - navReserved);
+            }
             ctx.avail[def] = totalFree;
             return totalFree;
         }
