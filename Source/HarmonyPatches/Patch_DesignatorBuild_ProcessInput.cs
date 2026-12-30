@@ -134,7 +134,7 @@ namespace DigitalStorage.HarmonyPatches
 
         private static bool PrefixInner(Designator_Build __instance)
         {
-            if (Patch_DesignatorBuild_ProcessInput_Transpiler.Applied && !HasRemoteOnlyStuff(__instance)) return true;
+            if (Patch_DesignatorBuild_ProcessInput_Transpiler.Applied && !HasUncountedCoreStuff(__instance)) return true;
 
             var thingDef = __instance.PlacingDef as ThingDef;
             if (thingDef == null || !thingDef.MadeFromStuff) return true;
@@ -200,28 +200,31 @@ namespace DigitalStorage.HarmonyPatches
         }
 
         /// <summary>
-        /// 仅在跨图己方核心中存在本地地图 resourceCounter 尚未登记的可用建材时，
-        /// 允许兜底菜单接管（原版 ProcessInput 循环只遍历本地 map.resourceCounter.AllCountedAmounts）。
+        /// 当任意本地或跨图己方核心中存在本地地图 resourceCounter.AllCountedAmounts 尚未收录的可用建材时
+        /// （例如远程独有建材、CountAsResource == false 的 Mod 建材或尚未刷新的核心建材），
+        /// 允许兜底菜单接管以确保选材菜单完整展示核心内材料。
         /// </summary>
-        private static bool HasRemoteOnlyStuff(Designator_Build designator)
+        private static bool HasUncountedCoreStuff(Designator_Build designator)
         {
             ThingDef placingDef = designator != null ? designator.PlacingDef as ThingDef : null;
             if (placingDef == null || !placingDef.MadeFromStuff) return false;
 
             Map localMap = designator.Map;
-            if (localMap == null) return false;
+            if (localMap == null || localMap.resourceCounter == null || localMap.resourceCounter.AllCountedAmounts == null)
+            {
+                return false;
+            }
 
             List<Map> maps = Find.Maps;
-            if (maps == null || maps.Count <= 1) return false;
+            if (maps == null || maps.Count == 0) return false;
 
+            Dictionary<ThingDef, int> counted = localMap.resourceCounter.AllCountedAmounts;
             for (int m = 0; m < maps.Count; m++)
             {
-                Map otherMap = maps[m];
-                if (otherMap == null || otherMap == localMap) continue;
+                Map map = maps[m];
+                if (map == null || map.haulDestinationManager == null) continue;
 
-                List<IHaulSource> sources = otherMap.haulDestinationManager != null
-                    ? otherMap.haulDestinationManager.AllHaulSourcesListForReading
-                    : null;
+                List<IHaulSource> sources = map.haulDestinationManager.AllHaulSourcesListForReading;
                 if (sources == null) continue;
 
                 for (int i = 0; i < sources.Count; i++)
@@ -234,19 +237,19 @@ namespace DigitalStorage.HarmonyPatches
                     {
                         continue;
                     }
-                    ThingOwner held = core.GetDirectlyHeldThings();
-                    if (held == null) continue;
+                    Dictionary<ThingDef, List<Thing>> byDef = CoreInventoryIndex.GetByDefMap(core);
+                    if (byDef == null || byDef.Count == 0) continue;
 
-                    for (int j = 0; j < held.Count; j++)
+                    foreach (KeyValuePair<ThingDef, List<Thing>> kv in byDef)
                     {
-                        Thing t = held[j];
-                        ThingDef stuffDef = t != null ? t.def : null;
-                        if (stuffDef == null || t.Destroyed || t.stackCount <= 0
-                            || !stuffDef.IsStuff || !stuffDef.stuffProps.CanMake(placingDef))
+                        ThingDef stuffDef = kv.Key;
+                        if (stuffDef == null || kv.Value == null || kv.Value.Count == 0
+                            || !stuffDef.IsStuff || stuffDef.stuffProps == null
+                            || !stuffDef.stuffProps.CanMake(placingDef))
                         {
                             continue;
                         }
-                        if (!localMap.resourceCounter.AllCountedAmounts.ContainsKey(stuffDef))
+                        if (!counted.ContainsKey(stuffDef))
                         {
                             return true;
                         }

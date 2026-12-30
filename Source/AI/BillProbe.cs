@@ -652,7 +652,16 @@ namespace DigitalStorage.AI
 
             List<LocalTargetInfo> q = job.targetQueueB;
             int n = (q == null) ? 0 : q.Count;
-            if (n == 0) return false;
+            if (n == 0)
+            {
+                RecipeDef recipe = (job.bill != null) ? job.bill.recipe : null;
+                if (recipe != null && (recipe.ingredients == null || recipe.ingredients.Count == 0))
+                {
+                    // 零原料配方（如矿井 / 采石场类工作台）：无需从核心扣料，直接放行
+                    return true;
+                }
+                return false;
+            }
 
             // ① 抄原版这一轮的账：每项 = (def, 需要几件, 它挑中的那一堆)。
             //    def 与件数**照抄原版**（营养换算/混料/取整全在后面算好了），只把"从哪堆拿"换掉。
