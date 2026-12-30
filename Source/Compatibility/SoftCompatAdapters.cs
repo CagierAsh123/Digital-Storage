@@ -539,11 +539,7 @@ namespace DigitalStorage.Compatibility
             for (int i = 0; i < cores.Count; i++)
             {
                 Building_StorageCore core = cores[i];
-                if (!core.ApparelSourceEnabled || core.IsForbidden(pawn))
-                {
-                    continue;
-                }
-                if (!pawn.CanReserveAndReach(core, PathEndMode.InteractionCell, pawn.NormalMaxDanger()))
+                if (!core.ApparelSourceEnabled || UniversalStorageCore.IsCoreOrItemForbiddenForPawn(core, pawn))
                 {
                     continue;
                 }

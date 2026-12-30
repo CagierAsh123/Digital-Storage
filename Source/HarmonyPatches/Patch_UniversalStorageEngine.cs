@@ -10,6 +10,35 @@ using Verse.AI;
 
 namespace DigitalStorage.HarmonyPatches
 {
+    [HarmonyPatch(typeof(ForbidUtility), nameof(ForbidUtility.IsForbidden), new[] { typeof(Thing), typeof(Pawn) })]
+    internal static class Patch_ForbidUtility_IsForbidden_RemoteCoreItems
+    {
+        private static bool Prefix(Thing t, Pawn pawn, ref bool __result)
+        {
+            if (t == null || t.Spawned)
+            {
+                return true;
+            }
+            Building_StorageCore core = t.ParentHolder as Building_StorageCore;
+            if (core == null)
+            {
+                return true;
+            }
+            if (pawn == null || !ForbidUtility.CaresAboutForbidden(pawn, cellTarget: false))
+            {
+                __result = false;
+                return false;
+            }
+            Faction faction = pawn.Faction;
+            Faction hostFaction = pawn.HostFaction;
+            __result = t.IsForbidden(faction)
+                || (hostFaction != null && t.IsForbidden(hostFaction))
+                || core.IsForbidden(faction)
+                || (hostFaction != null && core.IsForbidden(hostFaction));
+            return false;
+        }
+    }
+
     [HarmonyPatch(typeof(ItemAvailability), nameof(ItemAvailability.ThingsAvailableAnywhere))]
     internal static class Patch_ItemAvailability_ThingsAvailableAnywhere
     {
@@ -254,7 +283,7 @@ namespace DigitalStorage.HarmonyPatches
                         {
                             continue;
                         }
-                        if (t.IsForbidden(pawn))
+                        if (UniversalStorageCore.IsCoreOrItemForbiddenForPawn(t, pawn))
                         {
                             continue;
                         }
@@ -264,10 +293,6 @@ namespace DigitalStorage.HarmonyPatches
                         if (!ok)
                         {
                             if (!threwInvalidPos || thingReq.singleDef == null)
-                            {
-                                continue;
-                            }
-                            if (isLocal && !core.Position.InAllowedArea(pawn))
                             {
                                 continue;
                             }

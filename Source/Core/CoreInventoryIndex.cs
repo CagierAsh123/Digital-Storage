@@ -363,7 +363,7 @@ namespace DigitalStorage.Core
                 {
                     continue;
                 }
-                if (pawn != null ? t.IsForbidden(pawn) : t.IsForbidden(Faction.OfPlayer))
+                if (UniversalStorageCore.IsCoreOrItemForbiddenForPawn(t, pawn))
                 {
                     continue;
                 }

@@ -68,6 +68,31 @@ namespace DigitalStorage.Core
             return GetAvailableStackCount(t) <= 0;
         }
 
+        internal static bool IsCoreOrItemForbiddenForPawn(Thing t, Pawn pawn)
+        {
+            if (t == null)
+            {
+                return true;
+            }
+            if (pawn != null && !ForbidUtility.CaresAboutForbidden(pawn, cellTarget: false))
+            {
+                return false;
+            }
+            Faction faction = pawn != null ? (pawn.Faction ?? Faction.OfPlayer) : Faction.OfPlayer;
+            Faction hostFaction = pawn != null ? pawn.HostFaction : null;
+            if (t.IsForbidden(faction) || (hostFaction != null && t.IsForbidden(hostFaction)))
+            {
+                return true;
+            }
+            Building_StorageCore core = t.ParentHolder as Building_StorageCore;
+            if (core != null
+                && (core.IsForbidden(faction) || (hostFaction != null && core.IsForbidden(hostFaction))))
+            {
+                return true;
+            }
+            return false;
+        }
+
         internal static bool IsCoreItemReservableForPawn(
             Thing t,
             Pawn pawn,
@@ -86,9 +111,9 @@ namespace DigitalStorage.Core
             }
             if (pawn == null)
             {
-                return allowForbidden || !t.IsForbidden(Faction.OfPlayer);
+                return allowForbidden || !IsCoreOrItemForbiddenForPawn(t, null);
             }
-            if (!allowForbidden && t.IsForbidden(pawn))
+            if (!allowForbidden && IsCoreOrItemForbiddenForPawn(t, pawn))
             {
                 return false;
             }
@@ -115,7 +140,7 @@ namespace DigitalStorage.Core
             {
                 return false;
             }
-            if (pawn != null && core.Map == pawn.Map && core.IsForbidden(pawn))
+            if (IsCoreOrItemForbiddenForPawn(core, pawn))
             {
                 return false;
             }

@@ -228,7 +228,7 @@ namespace DigitalStorage.HarmonyPatches
                     {
                         continue;
                     }
-                    if (core.IsForbidden(pawn))
+                    if (UniversalStorageCore.IsCoreOrItemForbiddenForPawn(core, pawn))
                     {
                         continue;
                     }
@@ -316,7 +316,7 @@ namespace DigitalStorage.HarmonyPatches
                 {
                     continue;
                 }
-                if (t.IsForbidden(pawn) || !bill.IsFixedOrAllowedIngredient(t))
+                if (UniversalStorageCore.IsCoreOrItemForbiddenForPawn(t, pawn) || !bill.IsFixedOrAllowedIngredient(t))
                 {
                     continue;
                 }
