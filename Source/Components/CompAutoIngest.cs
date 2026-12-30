@@ -88,8 +88,11 @@ namespace DigitalStorage.Components
         private static readonly ConditionalWeakTable<Map, PawnJobTargetSnapshot> pawnJobSnapshots =
             new ConditionalWeakTable<Map, PawnJobTargetSnapshot>();
 
+        private const byte RoomPrisonFlagHasPrisoner = 1;
+        private const byte RoomPrisonFlagHasHemogenic = 2;
+
         private static int roomPrisonerCacheTick = -1;
-        private static readonly Dictionary<Room, bool> roomHasPrisonerCache = new Dictionary<Room, bool>(32);
+        private static readonly Dictionary<Room, byte> roomHasPrisonerCache = new Dictionary<Room, byte>(32);
 
         private static int lastSweepTick = -1;
 
@@ -768,26 +771,28 @@ namespace DigitalStorage.Components
         }
 
         /// <summary>
-        /// 这件东西是不是在**关押区**里。给囚犯送饭是"把饭丢在地上"：
-        /// <c>WorkGiver_Warden_DeliverFood:49</c> 建 <c>DeliverFood</c> 作业，落点
-        /// <c>job.targetC = RCellFinder.SpotToChewStandingNear(囚犯, 食物)</c>
-        /// （<c>SpotToStandDuringJob</c> 只在囚犯**自己的 region** 内 4 格找），
-        /// 而 <c>JobDriver_FoodDeliver:91</c> 直接 <c>TryDropCarriedThing</c> —— <b>不设禁止</b>。
-        /// ⇒ 那坨饭会进原版待搬表、被核心当场吸走，囚犯永远吃不到，监狱喂食整体失效。
+        /// 这件东西是不是**关押区内给囚犯留着的补给品**。给囚犯送饭（<c>JobDriver_FoodDeliver</c>）
+        /// 与给血族囚犯送血原包（<c>WorkGiver_Warden_DeliverHemogen</c>）都是直接把物品丢在地上且不设禁止。
         ///
-        /// <para>判据全部用**原版自己的概念**：房间是牢房（<c>Room.IsPrisonCell</c>，
-        /// 由房内"关囚犯的床"推出），或房间里有囚犯（覆盖"有围墙但没屋顶、原版不认作
-        /// prison cell"的牢房）。两种情况都不收。</para>
-        ///
-        /// <para>代价：真在牢房里的殖民地物资（误丢进去的钢材之类）也不会被吸走 ——
-        /// 那是囚犯的私人空间，本来就不该被自动清空。</para>
+        /// <para>精准豁免策略：
+        /// <list type="bullet">
+        /// <item>普通食物（<c>IsNutritionGivingIngestible</c> 且非血原包）：所在室内房间是牢房或有囚犯时豁免；</item>
+        /// <item>血原包（<c>HemogenPack</c>）：仅当该房间内存在血族囚犯（带 <c>Gene_Hemogen</c>）时豁免；
+        ///   非血族囚室抽血产出的血原包照常允许自动收纳；</item>
+        /// <item>其余非食物物品（器官、衣物、材料等）：不拦截，直接放行自动收纳。</item>
+        /// </list></para>
         /// </summary>
         private static bool IsInPrisonArea(Thing t, Map map)
         {
-            if (t == null || map == null) return false;
+            if (t == null || t.def == null || map == null) return false;
+
+            bool isHemogen = ModsConfig.BiotechActive && ThingDefOf.HemogenPack != null && t.def == ThingDefOf.HemogenPack;
+            bool isPrisonerFood = !isHemogen && t.def.IsNutritionGivingIngestible;
+            if (!isHemogen && !isPrisonerFood) return false;
+
             Room room = t.PositionHeld.GetRoom(map);
             if (room == null || room.TouchesMapEdge || room.PsychologicallyOutdoors) return false;
-            if (room.IsPrisonCell) return true;
+            if (isPrisonerFood && room.IsPrisonCell) return true;
 
             int now = Find.TickManager.TicksGame;
             if (roomPrisonerCacheTick != now)
@@ -795,26 +800,41 @@ namespace DigitalStorage.Components
                 roomPrisonerCacheTick = now;
                 roomHasPrisonerCache.Clear();
             }
-            bool cached;
-            if (roomHasPrisonerCache.TryGetValue(room, out cached)) return cached;
+            byte state;
+            if (!roomHasPrisonerCache.TryGetValue(room, out state))
+            {
+                state = ScanRoomPrisonerState(room);
+                roomHasPrisonerCache[room] = state;
+            }
+            return isHemogen
+                ? (state & RoomPrisonFlagHasHemogenic) != 0
+                : (state & RoomPrisonFlagHasPrisoner) != 0;
+        }
 
-            bool found = false;
+        private static byte ScanRoomPrisonerState(Room room)
+        {
+            byte state = 0;
+            byte fullMask = ModsConfig.BiotechActive
+                ? (byte)(RoomPrisonFlagHasPrisoner | RoomPrisonFlagHasHemogenic)
+                : RoomPrisonFlagHasPrisoner;
+
             List<Region> regions = room.Regions;
-            for (int i = 0; i < regions.Count && !found; i++)
+            for (int i = 0; i < regions.Count && state != fullMask; i++)
             {
                 List<Thing> pawns = regions[i].ListerThings.ThingsInGroup(ThingRequestGroup.Pawn);
                 for (int j = 0; j < pawns.Count; j++)
                 {
                     Pawn p = pawns[j] as Pawn;
-                    if (p != null && p.IsPrisoner)
+                    if (p == null || !p.IsPrisoner) continue;
+                    state |= RoomPrisonFlagHasPrisoner;
+                    if (ModsConfig.BiotechActive && p.genes != null && p.genes.GetFirstGeneOfType<Gene_Hemogen>() != null)
                     {
-                        found = true;
-                        break;
+                        state |= RoomPrisonFlagHasHemogenic;
                     }
+                    if (state == fullMask) break;
                 }
             }
-            roomHasPrisonerCache[room] = found;
-            return found;
+            return state;
         }
 
         private static bool CanCollect(Thing t, Map map)
