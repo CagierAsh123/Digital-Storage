@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using DigitalStorage.Backpack;
 using DigitalStorage.Components;
 using DigitalStorage.Core;
 using HarmonyLib;
@@ -310,32 +311,14 @@ namespace DigitalStorage.HarmonyPatches
         [ThreadStatic]
         private static bool inMaterialize;
 
-        private static bool IsNativeLocalContainerJob(JobDef def)
+        private static bool IsCompletelySkippedJob(JobDef def, Pawn pawn)
         {
             if (def == null)
             {
                 return true;
             }
-            if (def == JobDefOf.Wear
-                || def == JobDefOf.Equip
-                || def == JobDefOf.DoBill
-                || def == JobDefOf.HaulToCell
-                || def == JobDefOf.HaulToContainer
-                || def == JobDefOf.HaulToTransporter
-                || def == JobDefOf.CarryToBiosculpterPod)
-            {
-                return true;
-            }
-            return def.defName != null && def.defName.StartsWith("DigitalStorage_", StringComparison.Ordinal);
-        }
-
-        private static bool IsCompletelySkippedJob(JobDef def)
-        {
-            if (def == null)
-            {
-                return true;
-            }
-            if (def == JobDefOf.DoBill)
+            // 已挂载隐形背包的小人做 DoBill 走 0 距离背包路径；未挂背包的单位由 StartJob 原地取料。
+            if (def == JobDefOf.DoBill && HediffComp_Backpack.For(pawn) != null)
             {
                 return true;
             }
@@ -348,25 +331,31 @@ namespace DigitalStorage.HarmonyPatches
             {
                 return;
             }
-            if (IsCompletelySkippedJob(newJob.def))
-            {
-                return;
-            }
             Pawn pawn = PawnRef(__instance);
             if (!UniversalStorageCore.CanPawnUseCore(pawn) || !pawn.Spawned || pawn.Map == null)
             {
                 return;
             }
+            if (IsCompletelySkippedJob(newJob.def, pawn))
+            {
+                return;
+            }
 
-            bool nativeLocalSafe = IsNativeLocalContainerJob(newJob.def);
             inMaterialize = true;
             try
             {
-                TryMaterializeSingleTarget(ref newJob.targetA, TargetIndex.A, newJob, pawn, nativeLocalSafe);
-                TryMaterializeSingleTarget(ref newJob.targetB, TargetIndex.B, newJob, pawn, nativeLocalSafe);
-                TryMaterializeSingleTarget(ref newJob.targetC, TargetIndex.C, newJob, pawn, nativeLocalSafe);
-                TryMaterializeQueue(newJob.targetQueueA, newJob.countQueue, newJob, pawn, nativeLocalSafe);
-                TryMaterializeQueue(newJob.targetQueueB, newJob.countQueue, newJob, pawn, nativeLocalSafe);
+                Thing origA = newJob.targetA.HasThing ? newJob.targetA.Thing : null;
+                Thing origB = newJob.targetB.HasThing ? newJob.targetB.Thing : null;
+
+                TryMaterializeSingleTarget(ref newJob.targetA, TargetIndex.A, newJob, pawn);
+                TryMaterializeSingleTarget(ref newJob.targetB, TargetIndex.B, newJob, pawn);
+                TryMaterializeSingleTarget(ref newJob.targetC, TargetIndex.C, newJob, pawn);
+
+                Thing mappedA = (origA != null && newJob.targetA.HasThing && !ReferenceEquals(newJob.targetA.Thing, origA)) ? newJob.targetA.Thing : null;
+                Thing mappedB = (origB != null && newJob.targetB.HasThing && !ReferenceEquals(newJob.targetB.Thing, origB)) ? newJob.targetB.Thing : null;
+
+                TryMaterializeQueue(newJob.targetQueueA, newJob.countQueue, newJob, pawn, origA, mappedA);
+                TryMaterializeQueue(newJob.targetQueueB, newJob.countQueue, newJob, pawn, origB, mappedB);
             }
             catch (Exception ex)
             {
@@ -384,6 +373,10 @@ namespace DigitalStorage.HarmonyPatches
             if (free <= 0)
             {
                 return 0;
+            }
+            if (idx == TargetIndex.A && (job.def == JobDefOf.Wear || job.def == JobDefOf.Equip))
+            {
+                return 1;
             }
             if (job.count > 0)
             {
@@ -433,7 +426,7 @@ namespace DigitalStorage.HarmonyPatches
             return Math.Min(free, UniversalStorageCore.ComputeDefaultExtractCount(pawn, t));
         }
 
-        private static void TryMaterializeSingleTarget(ref LocalTargetInfo target, TargetIndex idx, Job job, Pawn pawn, bool nativeLocalSafe)
+        private static void TryMaterializeSingleTarget(ref LocalTargetInfo target, TargetIndex idx, Job job, Pawn pawn)
         {
             if (!target.HasThing)
             {
@@ -445,13 +438,14 @@ namespace DigitalStorage.HarmonyPatches
             {
                 return;
             }
-            if (nativeLocalSafe && core.Map == pawn.Map)
-            {
-                return;
-            }
 
             int want = ComputeSingleTargetWantCount(job, idx, t, pawn);
             if (want <= 0)
+            {
+                return;
+            }
+            int reserveCount = (t.def != null && t.def.stackLimit > 1) ? Math.Min(want, t.stackCount) : -1;
+            if (core.Map == pawn.Map && !pawn.CanReserve(t, 1, reserveCount, null, job.playerForced))
             {
                 return;
             }
@@ -466,7 +460,7 @@ namespace DigitalStorage.HarmonyPatches
             }
         }
 
-        private static void TryMaterializeQueue(List<LocalTargetInfo> queue, List<int> countQueue, Job job, Pawn pawn, bool nativeLocalSafe)
+        private static void TryMaterializeQueue(List<LocalTargetInfo> queue, List<int> countQueue, Job job, Pawn pawn, Thing origSingle, Thing mappedSingle)
         {
             if (queue == null || queue.Count == 0)
             {
@@ -484,6 +478,15 @@ namespace DigitalStorage.HarmonyPatches
                     continue;
                 }
                 Thing t = entry.Thing;
+                if (origSingle != null && mappedSingle != null && ReferenceEquals(t, origSingle))
+                {
+                    queue[i] = new LocalTargetInfo(mappedSingle);
+                    if (remainingBudget > 0)
+                    {
+                        remainingBudget = Math.Max(0, remainingBudget - mappedSingle.stackCount);
+                    }
+                    continue;
+                }
                 Building_StorageCore core;
                 if (!UniversalStorageCore.IsInEnabledStorageCore(t, out core))
                 {
@@ -491,10 +494,6 @@ namespace DigitalStorage.HarmonyPatches
                     {
                         remainingBudget = Math.Max(0, remainingBudget - t.stackCount);
                     }
-                    continue;
-                }
-                if (nativeLocalSafe && core.Map == pawn.Map)
-                {
                     continue;
                 }
 
@@ -513,6 +512,11 @@ namespace DigitalStorage.HarmonyPatches
                 }
 
                 if (want <= 0)
+                {
+                    continue;
+                }
+                int reserveCount = (t.def != null && t.def.stackLimit > 1) ? Math.Min(want, t.stackCount) : -1;
+                if (core.Map == pawn.Map && !pawn.CanReserve(t, 1, reserveCount, null, job.playerForced))
                 {
                     continue;
                 }
