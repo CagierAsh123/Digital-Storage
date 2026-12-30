@@ -79,6 +79,10 @@ namespace DigitalStorage.AI
             {
                 return null;
             }
+            if (FFFPlatformRemovalCompat.IsRemovePlatformScanner(scanner))
+            {
+                return FFFPlatformRemovalCompat.TryMakeTask(cell, map, desDef, scanner, comp);
+            }
             if (!TerrainActionReady(map, cell, desDef))
             {
                 return null;
@@ -133,6 +137,87 @@ namespace DigitalStorage.AI
                 return t != null && t.smoothedTerrain != null;
             }
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Fortified Features Framework (FFF) / DMS Expanded 「拆除平台」（FFF_RemovePlatform）软兼容：
+    /// 其 WorkGiver_RemovePlatform 继承 WorkGiver_ConstructAffectFloor，但 JobDriver_RemovePlatform 直接继承 JobDriver。
+    /// </summary>
+    internal static class FFFPlatformRemovalCompat
+    {
+        private delegate bool CanRemoveAtDelegate(IntVec3 c, Map map, out string reason);
+
+        private static bool resolved;
+        private static Type removePlatformGiverType;
+        private static CanRemoveAtDelegate dCanRemoveAt;
+        private static Func<IntVec3, Map, bool> dAnyPawnAt;
+        private static Func<TerrainDef, float> dWorkAmount;
+        private static Action<IntVec3, Map, bool> dRemove;
+
+        private static void EnsureResolved()
+        {
+            if (resolved) return;
+            resolved = true;
+            removePlatformGiverType = AccessTools.TypeByName("Fortified.WorkGiver_RemovePlatform");
+            Type utilType = AccessTools.TypeByName("Fortified.PlatformRemovalUtility");
+            if (removePlatformGiverType == null || utilType == null) return;
+
+            MethodInfo mCanRemove = AccessTools.Method(utilType, "CanRemoveAt", new[] { typeof(IntVec3), typeof(Map), typeof(string).MakeByRefType() });
+            MethodInfo mAnyPawn = AccessTools.Method(utilType, "AnyPawnAt", new[] { typeof(IntVec3), typeof(Map) });
+            MethodInfo mWorkAmount = AccessTools.Method(utilType, "WorkAmount", new[] { typeof(TerrainDef) });
+            MethodInfo mRemove = AccessTools.Method(utilType, "Remove", new[] { typeof(IntVec3), typeof(Map), typeof(bool) });
+            if (mCanRemove != null && mAnyPawn != null && mWorkAmount != null && mRemove != null)
+            {
+                dCanRemoveAt = (CanRemoveAtDelegate)Delegate.CreateDelegate(typeof(CanRemoveAtDelegate), mCanRemove);
+                dAnyPawnAt = AccessTools.MethodDelegate<Func<IntVec3, Map, bool>>(mAnyPawn);
+                dWorkAmount = AccessTools.MethodDelegate<Func<TerrainDef, float>>(mWorkAmount);
+                dRemove = AccessTools.MethodDelegate<Action<IntVec3, Map, bool>>(mRemove);
+            }
+        }
+
+        internal static bool IsRemovePlatformScanner(WorkGiver_Scanner scanner)
+        {
+            EnsureResolved();
+            return removePlatformGiverType != null && scanner != null && removePlatformGiverType.IsInstanceOfType(scanner);
+        }
+
+        internal static DigitalTask TryMakeTask(IntVec3 cell, Map map, DesignationDef desDef, WorkGiver_Scanner scanner, CompDigitalWorker comp)
+        {
+            if (dCanRemoveAt == null || dAnyPawnAt == null || dWorkAmount == null || dRemove == null)
+            {
+                return null;
+            }
+            string reason;
+            if (!dCanRemoveAt(cell, map, out reason) || dAnyPawnAt(cell, map))
+            {
+                return null;
+            }
+            float totalWork = Math.Max(1f, dWorkAmount(map.terrainGrid.TopTerrainAt(cell)));
+            return new DigitalTask_DirectAction(
+                comp,
+                null,
+                cell,
+                true,
+                totalWork,
+                scanner.def.label ?? desDef.defName,
+                (p, m) =>
+                {
+                    string r;
+                    return m.designationManager.DesignationAt(cell, desDef) != null
+                        && dCanRemoveAt(cell, m, out r)
+                        && !dAnyPawnAt(cell, m);
+                },
+                (p, m) =>
+                {
+                    string r;
+                    if (dCanRemoveAt(cell, m, out r) && !dAnyPawnAt(cell, m))
+                    {
+                        dRemove(cell, m, true);
+                        Designation d = m.designationManager.DesignationAt(cell, desDef);
+                        if (d != null) d.Delete();
+                    }
+                });
         }
     }
 
