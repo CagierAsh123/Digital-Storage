@@ -701,6 +701,23 @@ namespace DigitalStorage.Components
             if (mode == DestroyMode.Deconstruct || mode == DestroyMode.KillFinalize)
                 DropAllContents();
 
+            // 逆重飞船起飞/打包/迁移等非落地离场时，原版 Thing.DeSpawn 只摘除 IHaulSource 自身，
+            // 不会把仍在 innerContainer 中的物品从旧地图 listerHaulables 移除；若旧地图残留引用，
+            // 后续 LimboRescue 会把飞行中飞船核心里的物品误判成游离物品并强行抠出空投。
+            Map map = Map;
+            if (map != null && map.listerHaulables != null && innerContainer != null && innerContainer.Count > 0)
+            {
+                ICollection<Thing> haulables = map.listerHaulables.ThingsPotentiallyNeedingHauling();
+                if (haulables != null && haulables.Count > 0)
+                {
+                    for (int i = 0; i < innerContainer.Count; i++)
+                    {
+                        Thing item = innerContainer[i];
+                        if (item != null) haulables.Remove(item);
+                    }
+                }
+            }
+
             // 注销替身要在 base.DeSpawn 之前（那时 Map 还在），否则 allGroupsInOrder 会留一个僵尸组
             UnregisterCompatSlotGroup();
 

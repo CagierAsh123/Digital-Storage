@@ -34,18 +34,31 @@ namespace DigitalStorage.HarmonyPatches
     [HarmonyPatch(typeof(ListerHaulables), "ShouldBeHaulable")]
     internal static class Patch_ListerHaulables_ShouldBeHaulable_Limbo
     {
-        private static bool Prefix(Thing t, ref bool __result)
+        private static readonly AccessTools.FieldRef<ListerHaulables, Map> MapOf =
+            AccessTools.FieldRefAccess<ListerHaulables, Map>("map");
+
+        private static bool Prefix(ListerHaulables __instance, Thing t, ref bool __result)
         {
             if (t == null || t.Destroyed)
             {
                 __result = false;
                 return false;
             }
-            if (t.MapHeld != null) return true;
-
-            // 无主物品：不判"可搬"，否则它会长期占着 listerHaulables 并让原版扫描空引用
-            __result = false;
-            return false;
+            Map heldMap = t.MapHeld;
+            if (heldMap == null)
+            {
+                // 无主或跨图飞行中（例如逆重飞船在途核心内容物）：不判"可搬"
+                __result = false;
+                return false;
+            }
+            Map listMap = (__instance != null) ? MapOf(__instance) : null;
+            if (listMap != null && heldMap != listMap)
+            {
+                // 属于另一张地图的物品不能混进本图搬运表
+                __result = false;
+                return false;
+            }
+            return true;
         }
     }
 
@@ -55,14 +68,14 @@ namespace DigitalStorage.HarmonyPatches
     ///
     /// <para>每 256 tick 随 <c>ListerHaulables.ListerHaulablesTick</c> 收一次
     /// （按地图 <c>uniqueID</c> 错峰，避免多图同 tick 全扫）：
-    /// 遍历列表里 <c>MapHeld == null && !Destroyed</c> 的物品 ⇒
-    /// <b>先塞进最近的核心</b>（这正是玩家原本在做的操作）⇒ 塞不进就落地到核心旁 ⇒
-    /// 都不行就从列表里摘掉（它已经搬不了了，留着只会刷屏），并留一条日志。</para>
-    ///
-    /// <para>救的对象是**真实物品**：<c>Verse.GenLeaving</c> 在"落地失败"时会
-    /// <c>break</c> 并让剩下的东西留在一个 <c>new ThingOwner&lt;Thing&gt;()</c>（<c>Owner == null</c>）里，
-    /// 那就是报障日志里 <c>current container owner=null</c> 的来源。这类物品本身没有任何列表引用它，
-    /// 只有"混进了搬运列表"这一种可被抓到的状态 —— 抓到了就顺手救回。</para>
+    /// <list type="bullet">
+    /// <item>已销毁、已迁往其他地图、或仍安全待在有效容器内（例如在途逆重飞船的存储核心/商队背包，
+    ///   <c>t.holdingOwner.Owner != null</c> 且未销毁）的残留引用：<b>仅从本图搬运表摘除</b>，
+    ///   绝不强行从原容器抠出空投；</item>
+    /// <item>真正无主游离的物品（<c>MapHeld == null</c> 且无有效持有者）：<b>先从搬运表摘除旧引用</b>，
+    ///   再尝试塞进最近核心或落到地面（落地时原版 <c>Notify_Spawned</c> 会重新登记进搬运表，
+    ///   不会被事后的 <c>Notify_DeSpawned</c> 误删导致地面物品彻底隐身）。</item>
+    /// </list></para>
     /// </summary>
     [HarmonyPatch(typeof(ListerHaulables), "ListerHaulablesTick")]
     internal static class Patch_ListerHaulables_LimboRescue
@@ -74,6 +87,16 @@ namespace DigitalStorage.HarmonyPatches
             AccessTools.FieldRefAccess<ListerHaulables, Map>("map");
 
         private static readonly List<Thing> scratch = new List<Thing>();
+
+        private static bool IsOwnedByLiveHolder(Thing t)
+        {
+            ThingOwner holder = t.holdingOwner;
+            if (holder == null) return false;
+            IThingHolder owner = holder.Owner;
+            if (owner == null) return false;
+            if (owner is Thing ownerThing && ownerThing.Destroyed) return false;
+            return true;
+        }
 
         private static void Postfix(ListerHaulables __instance)
         {
@@ -88,39 +111,45 @@ namespace DigitalStorage.HarmonyPatches
             foreach (Thing t in haulables)
             {
                 if (t == null) continue;
-                if (t.Destroyed || t.MapHeld == null) scratch.Add(t);
+                Map heldMap = t.MapHeld;
+                if (t.Destroyed || heldMap == null || heldMap != map) scratch.Add(t);
             }
             if (scratch.Count == 0) return;
 
             int saved = 0;
-            int dropped = 0;
+            int orphanedDropped = 0;
             for (int i = 0; i < scratch.Count; i++)
             {
                 Thing t = scratch[i];
                 if (t == null) continue;
 
-                if (!t.Destroyed)
-                {
-                    try
-                    {
-                        if (TrySalvage(map, t)) saved++;
-                    }
-                    catch (Exception e)
-                    {
-                        Log.ErrorOnce("[DigitalStorage] 救游离物品时出错：" + e, 0x4C494D42);
-                    }
-                }
+                // 必须在 TrySalvage 之前摘除旧引用：若 TrySalvage 将物品 GenPlace 到本图地面，
+                // 原版 Notify_Spawned 会把它重新加入 listerHaulables；若在事后再调 Notify_DeSpawned，
+                // 会把刚落地的物品立刻删出搬运表，导致小人与自动收纳都再也看不见它。
+                haulables.Remove(t);
 
-                // 无论救没救回来，它都不该继续待在搬运列表里：
-                // 救回来的已经落到地上了（下一轮 Check 会重新判定），没救回来的搬不了。
-                __instance.Notify_DeSpawned(t);
-                dropped++;
+                if (t.Destroyed) continue;
+
+                // 属于另一张地图、或安全存放在有效容器里（如飞行中的逆重飞船存储核心/运输舱/商队）
+                // 的物品不是游离物品——仅清理旧地图搬运表中的残留引用，绝不抠出。
+                Map heldMap = t.MapHeld;
+                if ((heldMap != null && heldMap != map) || t.Spawned || IsOwnedByLiveHolder(t)) continue;
+
+                orphanedDropped++;
+                try
+                {
+                    if (TrySalvage(map, t)) saved++;
+                }
+                catch (Exception e)
+                {
+                    Log.ErrorOnce("[DigitalStorage] 救游离物品时出错：" + e, 0x4C494D42);
+                }
             }
 
-            if (saved > 0 || dropped > 0)
+            if (saved > 0 || orphanedDropped > 0)
             {
                 Log.Warning("[DigitalStorage] 搬运列表里发现游离物品（不属于任何容器、没有地图，会让小人搬运时刷空引用）："
-                            + "救回 " + saved + " 件、摘掉 " + dropped + " 件。地图=" + map);
+                            + "救回 " + saved + " 件、摘掉 " + orphanedDropped + " 件。地图=" + map);
             }
             scratch.Clear();
         }
