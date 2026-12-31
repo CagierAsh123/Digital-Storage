@@ -801,13 +801,16 @@ namespace DigitalStorage.Components
             if (map.reservationManager != null
                 && map.reservationManager.IsReservedByAnyoneOf(line.Bench, Faction.OfPlayer)) return false;
 
-            // 原料还在容器里、数量还够（可能被真人或别的代理拿走了）
+            // 原料还在己方可用核心容器里（含跨图核心）、数量还够（可能被真人或别的代理拿走了）
             for (int i = 0; i < line.Ingredients.Length; i++)
             {
                 Thing t = line.Ingredients[i];
                 if (t == null || t.Destroyed) return false;
                 Building_StorageCore core = t.ParentHolder as Building_StorageCore;
-                if (core == null || core.Map != map) return false;
+                if (core == null || core.Destroyed || !core.Spawned || core.Map == null || !UniversalStorageCore.IsCoreOwnedByPlayer(core))
+                {
+                    return false;
+                }
                 if (line.Counts[i] > t.stackCount) return false;
             }
             return true;
@@ -896,23 +899,18 @@ namespace DigitalStorage.Components
 
             int total = 0;
 
-            // ── ① 核心容器内（O(1) CoreInventoryIndex 查询）──
-            List<IHaulSource> sources = (map.haulDestinationManager != null) ? map.haulDestinationManager.AllHaulSourcesListForReading : null;
-            if (sources != null)
+            // ── ① 全图可用核心容器内（O(1) CoreInventoryIndex 查询，含跨图核心）──
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectUsableCoresLocalFirst(map, cores);
+            for (int i = 0; i < cores.Count; i++)
             {
-                for (int i = 0; i < sources.Count; i++)
+                Building_StorageCore core = cores[i];
+                for (int j = 0; j < products.Count; j++)
                 {
-                    Building_StorageCore core = sources[i] as Building_StorageCore;
-                    if (core != null && core.IsUsableNow)
+                    ThingDef prodDef = (products[j] != null) ? products[j].thingDef : null;
+                    if (prodDef != null)
                     {
-                        for (int j = 0; j < products.Count; j++)
-                        {
-                            ThingDef prodDef = (products[j] != null) ? products[j].thingDef : null;
-                            if (prodDef != null)
-                            {
-                                total += CoreInventoryIndex.CountRawInCore(core, prodDef);
-                            }
-                        }
+                        total += CoreInventoryIndex.CountRawInCore(core, prodDef);
                     }
                 }
             }

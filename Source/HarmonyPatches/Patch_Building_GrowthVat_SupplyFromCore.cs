@@ -117,12 +117,16 @@ namespace DigitalStorage.HarmonyPatches
                 {
                     Thing t = candidates[i];
                     if (t == null || t.Destroyed) continue;
-                    // 只认核心里的（上一轮搬走的会被这条挡掉，顺带防重复计数）
-                    if (!(t.ParentHolder is Building_StorageCore)) continue;
+                    // 只认可用且开启出库的己方核心里的（上一轮搬走的会被这条挡掉，顺带防重复计数）
+                    Building_StorageCore core = t.ParentHolder as Building_StorageCore;
+                    if (core == null || !UniversalStorageCore.IsCoreOwnedByPlayer(core) || !core.IsUsableNow || !core.HaulSourceEnabled) continue;
                     if (t.def == null) continue;
                     if (t.IsForbidden(Faction.OfPlayer)) continue;
-                    // 已被别人预订的料不抢（原版搬运工 / 本 mod 派出去的取料 job）
-                    if (resMgr != null && resMgr.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
+                    // 已被别人预订的料不抢（检查源核心所在地图的 ReservationManager）
+                    ReservationManager coreRes = (core.Map != null) ? core.Map.reservationManager : resMgr;
+                    if (coreRes != null && coreRes.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
+                    int free = UniversalStorageCore.GetAvailableStackCount(t);
+                    if (free <= 0) continue;
                     // 原版闸门：玩家给这台舱设的食物过滤器
                     if (!vat.CanAcceptNutrition(t)) continue;
 
@@ -132,8 +136,8 @@ namespace DigitalStorage.HarmonyPatches
                     if (nutrition > need) continue;
 
                     pick = t;
-                    // 原版同一行：ceil(缺口 / 单品营养)，再被这一堆的数量兜住
-                    pickCount = Math.Min(t.stackCount, Mathf.CeilToInt(need / nutrition));
+                    // 原版同一行：ceil(缺口 / 单品营养)，再被这一堆未认领数量兜住
+                    pickCount = Math.Min(free, Mathf.CeilToInt(need / nutrition));
                     break;
                 }
 

@@ -27,18 +27,30 @@ namespace DigitalStorage.Core
     internal static class CoreSupply
     {
         /// <summary>
-        /// 本图可用核心（已通电），按离 <paramref name="near"/> 的距离升序。
-        /// 排序只为**确定性**（复现时能说清"从哪个核心取的"），不是选择规则。
+        /// 可用核心（已通电且开启出库）：本图核心按离 <paramref name="near"/> 距离升序，
+        /// 随后追加其他地图的可用己方核心（本图优先，跨图兜底）。
         /// </summary>
         public static List<Building_StorageCore> CoresNearestFirst(Map map, IntVec3 near)
         {
-            List<Building_StorageCore> cores = CoreFinder.AllUsableCores(map);
-            if (cores.Count > 1)
+            List<Building_StorageCore> all = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(map, true, all);
+            if (all.Count <= 1 || map == null)
             {
-                cores.Sort((a, b) => (a.Position - near).LengthHorizontalSquared
-                    .CompareTo((b.Position - near).LengthHorizontalSquared));
+                return all;
             }
-            return cores;
+
+            int localCount = 0;
+            while (localCount < all.Count && all[localCount].Map == map)
+            {
+                localCount++;
+            }
+            if (localCount > 1)
+            {
+                all.Sort(0, localCount, Comparer<Building_StorageCore>.Create((a, b) =>
+                    (a.Position - near).LengthHorizontalSquared
+                        .CompareTo((b.Position - near).LengthHorizontalSquared)));
+            }
+            return all;
         }
 
         /// <summary>

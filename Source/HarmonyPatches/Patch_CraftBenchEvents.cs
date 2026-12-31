@@ -188,8 +188,9 @@ namespace DigitalStorage.HarmonyPatches
                 return false;
             }
 
-            List<IHaulSource> sources = (map.haulDestinationManager != null) ? map.haulDestinationManager.AllHaulSourcesListForReading : null;
-            if (sources == null || sources.Count == 0)
+            if (tmpCores == null) tmpCores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(map, true, tmpCores);
+            if (tmpCores.Count == 0)
             {
                 __result = false;
                 return false;
@@ -217,65 +218,25 @@ namespace DigitalStorage.HarmonyPatches
 
             try
             {
-                for (int s = 0; s < sources.Count; s++)
+                // Pass 1: 本图核心优先（本图凑得齐就不扫跨图核心）
+                CollectStacksForPass(tmpCores, map, true, checkRadius, giverPos, searchRadius, allFixed, bill, ingredients, pawn, tmpCandidates, tmpSeenDefs);
+                if (tmpCandidates.Count > 0 && D_TryFindInSet(tmpCandidates, bill, chosen, rootCell, billGiver is Pawn, missingIngredients))
                 {
-                    Building_StorageCore core = sources[s] as Building_StorageCore;
-                    if (core == null || !core.HaulSourceEnabled || !core.Spawned || core.Destroyed)
-                    {
-                        continue;
-                    }
-                    if (checkRadius && !core.Position.InHorDistOf(giverPos, searchRadius))
-                    {
-                        continue;
-                    }
-                    if (UniversalStorageCore.IsCoreOrItemForbiddenForPawn(core, pawn))
-                    {
-                        continue;
-                    }
-
-                    Dictionary<ThingDef, List<Thing>> byDef = CoreInventoryIndex.GetByDefMap(core);
-                    if (byDef == null || byDef.Count == 0)
-                    {
-                        continue;
-                    }
-
-                    if (allFixed)
-                    {
-                        tmpSeenDefs.Clear();
-                        for (int i = 0; i < ingredients.Count; i++)
-                        {
-                            ThingDef fixedDef = ingredients[i].FixedIngredient;
-                            if (fixedDef == null || !tmpSeenDefs.Add(fixedDef))
-                            {
-                                continue;
-                            }
-                            List<Thing> stacks;
-                            if (byDef.TryGetValue(fixedDef, out stacks))
-                            {
-                                AppendUsableStacks(stacks, core, bill, ingredients, pawn, tmpCandidates);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        foreach (KeyValuePair<ThingDef, List<Thing>> kv in byDef)
-                        {
-                            ThingDef def = kv.Key;
-                            if (def == null || !DefAllowedForBill(def, bill, ingredients))
-                            {
-                                continue;
-                            }
-                            AppendUsableStacks(kv.Value, core, bill, ingredients, pawn, tmpCandidates);
-                        }
-                    }
+                    __result = true;
+                    return false;
                 }
 
-                if (tmpCandidates.Count == 0)
+                // Pass 2: 跨图核心兜底（保留本图候选并追加跨图候选，支持跨地图混拼原料）
+                int beforeRemote = tmpCandidates.Count;
+                CollectStacksForPass(tmpCores, map, false, false, giverPos, searchRadius, allFixed, bill, ingredients, pawn, tmpCandidates, tmpSeenDefs);
+                if (tmpCandidates.Count == 0 || tmpCandidates.Count == beforeRemote)
                 {
                     __result = false;
                     return false;
                 }
 
+                chosen.Clear();
+                if (missingIngredients != null) missingIngredients.Clear();
                 __result = D_TryFindInSet(tmpCandidates, bill, chosen, rootCell, billGiver is Pawn, missingIngredients);
                 return false;
             }
@@ -283,6 +244,78 @@ namespace DigitalStorage.HarmonyPatches
             {
                 tmpCandidates.Clear();
                 tmpSeenDefs.Clear();
+                tmpCores.Clear();
+            }
+        }
+
+        [ThreadStatic]
+        private static List<Building_StorageCore> tmpCores;
+
+        private static void CollectStacksForPass(
+            List<Building_StorageCore> cores,
+            Map localMap,
+            bool wantLocal,
+            bool checkRadius,
+            IntVec3 giverPos,
+            float searchRadius,
+            bool allFixed,
+            Bill bill,
+            List<IngredientCount> ingredients,
+            Pawn pawn,
+            List<Thing> dest,
+            HashSet<ThingDef> seenDefs)
+        {
+            for (int s = 0; s < cores.Count; s++)
+            {
+                Building_StorageCore core = cores[s];
+                if ((core.Map == localMap) != wantLocal)
+                {
+                    continue;
+                }
+                if (wantLocal && checkRadius && !core.Position.InHorDistOf(giverPos, searchRadius))
+                {
+                    continue;
+                }
+                if (UniversalStorageCore.IsCoreOrItemForbiddenForPawn(core, pawn))
+                {
+                    continue;
+                }
+
+                Dictionary<ThingDef, List<Thing>> byDef = CoreInventoryIndex.GetByDefMap(core);
+                if (byDef == null || byDef.Count == 0)
+                {
+                    continue;
+                }
+
+                if (allFixed)
+                {
+                    seenDefs.Clear();
+                    for (int i = 0; i < ingredients.Count; i++)
+                    {
+                        ThingDef fixedDef = ingredients[i].FixedIngredient;
+                        if (fixedDef == null || !seenDefs.Add(fixedDef))
+                        {
+                            continue;
+                        }
+                        List<Thing> stacks;
+                        if (byDef.TryGetValue(fixedDef, out stacks))
+                        {
+                            AppendUsableStacks(stacks, core, bill, ingredients, pawn, dest);
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (KeyValuePair<ThingDef, List<Thing>> kv in byDef)
+                    {
+                        ThingDef def = kv.Key;
+                        if (def == null || !DefAllowedForBill(def, bill, ingredients))
+                        {
+                            continue;
+                        }
+                        AppendUsableStacks(kv.Value, core, bill, ingredients, pawn, dest);
+                    }
+                }
             }
         }
 

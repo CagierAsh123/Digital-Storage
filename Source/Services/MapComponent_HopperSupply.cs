@@ -173,7 +173,8 @@ namespace DigitalStorage.Services
                 Building_StorageCore core = t.ParentHolder as Building_StorageCore;
                 if (core == null || !UniversalStorageCore.IsCoreOwnedByPlayer(core) || !core.HaulSourceEnabled) continue;
                 if (t.IsForbidden(Faction.OfPlayer)) continue;
-                if (resMgr != null && resMgr.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
+                ReservationManager coreRes = (core.Map != null) ? core.Map.reservationManager : resMgr;
+                if (coreRes != null && coreRes.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
 
                 int free = UniversalStorageCore.GetAvailableStackCount(t);
                 if (free <= 0) continue;

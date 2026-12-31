@@ -60,7 +60,11 @@ namespace DigitalStorage.AI
                 if (t == null || t.Destroyed) { Rollback(ingredients, owners); return CraftResult.Invalid; }
 
                 Building_StorageCore core = t.ParentHolder as Building_StorageCore;
-                if (core == null || core.Map != map) { Rollback(ingredients, owners); return CraftResult.Invalid; }
+                if (core == null || core.Destroyed || !core.Spawned || core.Map == null || !UniversalStorageCore.IsCoreOwnedByPlayer(core))
+                {
+                    Rollback(ingredients, owners);
+                    return CraftResult.Invalid;
+                }
 
                 int need = line.Counts[i];
                 if (need <= 0) continue;
@@ -156,28 +160,25 @@ namespace DigitalStorage.AI
         }
 
         /// <summary>
-        /// 产物去向（用户拍板）：**直塞最近的核心**；核心不收（过滤器/容量）或没有核心 ⇒ 落在台子旁。
-        /// 不走 <c>bill.GetStoreMode()</c> —— 自动化出来的东西一律进核心，"落地"只是失败兜底。
+        /// 产物去向：本图可用核心（按优先级降序 → 距离升序）→ 跨图可用核心（按优先级降序），
+        /// 先按过滤器入库，若全部核心均被过滤器拒收再绕过筛选入库；若全图无可用核心再兜底本图断电核心或落地。
         /// </summary>
         private static void StoreProducts(CompBillAutomation comp, CraftPlan plan, List<Thing> products, Map map, Thing bench)
         {
             if (products == null || products.Count == 0) return;
 
-            Building_StorageCore core = DigitalDropRedirect.NearestUsableCore(map, bench.PositionHeld);
             IntVec3 cell = bench.PositionHeld;
+            List<Building_StorageCore> destCores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectDestinationCoresLocalFirst(map, cell, destCores);
 
-            // ★ 兜底：NearestUsableCore 只认【已通电】的核心（IsUsableNow = Spawned && Powered）。
-            //   核心没电 / 刚好在断电瞬间时它会返回 null ⇒ 产物全部落地 ⇒
-            //   「制作完成：X（核心放不下或未启用，放在工作台旁）」一直刷。
-            //   这里退一步：本图有核心就挑最近的那台（哪怕没电）——产物进核心比落一地好，
-            //   等来电了自己会被正常使用。
-            if (core == null)
+            Building_StorageCore fallbackUnpowered = null;
+            if (destCores.Count == 0)
             {
-                core = FindNearestCoreIgnoringPower(map, bench.PositionHeld);
-                if (core != null)
+                fallbackUnpowered = FindNearestCoreIgnoringPower(map, cell);
+                if (fallbackUnpowered != null)
                 {
                     Log.ErrorOnce("[DigitalStorage] 没有【已通电】的核心，产物改送最近的核心（"
-                        + core.Position + "）—— 检查核心供电。", 0x44534398);
+                        + fallbackUnpowered.Position + "）—— 检查核心供电。", 0x44534398);
                 }
             }
 
@@ -186,27 +187,19 @@ namespace DigitalStorage.AI
                 Thing p = products[i];
                 if (p == null || p.Destroyed) continue;
 
-                // ★ 恢复原语义：Accepts 说不收就**落地**（不再绕过核心自己的存储筛选/容量判断直塞容器）。
-                //   "绕过"会把被禁用的物品塞进核心、并且每件都打一条未限流的 Warning（刷日志），
-                //   两件事都不该进上游。
-                if (core != null && DigitalDropRedirect.TryIngestUnspawned(core, p))
+                if (TryStoreIntoOrderedCores(destCores, p, false))
                 {
                     comp.NoteProduct(p, true);
                     continue;
                 }
 
-                // ★ 修复（用户反馈："造好的树测试的物品没被吸进核心里"）：
-                //   口径：**自动合成出来的产物一律优先送进核心**，只受容量 + 入库开关约束。
-                //   原来要求"这件产物是某个在跑 Job 需要的"才允许绕过筛选，但合成**做完那一刻**
-                //   Job 可能已经结束 / 已被清理 ⇒ 判定 false ⇒ 产物落地
-                //   （实况：已产出 26 件、落地 12 件）。
-                //
-                //   ⚠️ 适配上游 2026-10-12 的重构：旧接口
-                //     DigitalDropRedirect.TryIngestUnspawnedIgnoringFilter
-                //     Building_StorageCore.AcceptsByCapacityOnly
-                //   上游已删除（新版 TryStore 一律走 Accepts ⇒ 受筛选约束）。
-                //   这里自己判：容器有容量 + 入库开关/电力允许 ⇒ 直接塞进容器（跳过筛选）。
-                if (core != null && TryIngestIgnoringFilter(core, p))
+                if (TryStoreIntoOrderedCores(destCores, p, true))
+                {
+                    comp.NoteProduct(p, true);
+                    continue;
+                }
+
+                if (fallbackUnpowered != null && (DigitalDropRedirect.TryIngestUnspawned(fallbackUnpowered, p) || TryIngestIgnoringFilter(fallbackUnpowered, p)))
                 {
                     comp.NoteProduct(p, true);
                     continue;
@@ -223,6 +216,41 @@ namespace DigitalStorage.AI
                 Log.Error("[DigitalStorage] 制作代理产物既塞不进核心也落不了地，已丢弃：" + p);
                 if (!p.Destroyed) p.Destroy();
             }
+        }
+
+        private static bool TryStoreIntoOrderedCores(List<Building_StorageCore> cores, Thing p, bool ignoreFilter)
+        {
+            if (cores == null || cores.Count == 0 || p == null || p.Destroyed || p.Spawned || p.holdingOwner != null)
+            {
+                return false;
+            }
+            if (p.stackCount <= 0) return false;
+
+            for (int i = 0; i < cores.Count; i++)
+            {
+                if (p.Destroyed || p.holdingOwner != null || p.stackCount <= 0)
+                {
+                    return true;
+                }
+                Building_StorageCore core = cores[i];
+                if (core == null || core.Destroyed || !core.Spawned || !core.IsUsableNow || !core.HaulDestinationEnabled)
+                {
+                    continue;
+                }
+                int want = p.stackCount;
+                if (!ignoreFilter)
+                {
+                    if (!core.Accepts(p)) continue;
+                    ThingOwner held = core.GetDirectlyHeldThings();
+                    if (held == null || held.GetCountCanAccept(p, true) <= 0) continue;
+                    core.TryStore(p, want);
+                }
+                else
+                {
+                    core.TryStoreIgnoringFilter(p, want);
+                }
+            }
+            return p.Destroyed || p.holdingOwner != null || p.stackCount <= 0;
         }
 
         /// <summary>

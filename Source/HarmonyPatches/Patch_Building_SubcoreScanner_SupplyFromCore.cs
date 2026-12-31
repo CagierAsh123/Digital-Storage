@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using DigitalStorage.AI;
 using DigitalStorage.Components;
+using DigitalStorage.Core;
 using HarmonyLib;
 using RimWorld;
 using Verse;
@@ -115,21 +116,18 @@ namespace DigitalStorage.HarmonyPatches
             ThingOwner dest = scanner.innerContainer;
             if (dest == null) return;
 
-            List<Building_StorageCore> cores = CoreFinder.AllUsableCores(map);
+            List<Building_StorageCore> cores = CoreSupply.CoresNearestFirst(map, scanner.Position);
             if (cores.Count == 0) return;
-
-            IntVec3 pos = scanner.Position;
-            cores.Sort((a, b) => (a.Position - pos).LengthHorizontalSquared.CompareTo((b.Position - pos).LengthHorizontalSquared));
-
-            ReservationManager resMgr = map.reservationManager;
 
             for (int c = 0; c < cores.Count && need > 0; c++)
             {
                 Building_StorageCore core = cores[c];
-                if (core == null || !core.IsUsableNow) continue;
+                if (core == null || !core.IsUsableNow || !core.HaulSourceEnabled) continue;
 
                 ThingOwner owner = core.GetDirectlyHeldThings();
                 if (owner == null) continue;
+
+                ReservationManager coreRes = (core.Map != null) ? core.Map.reservationManager : null;
 
                 // 倒序遍历：整堆被搬走时 TryTransferToContainer 会把它从 owner 里摘掉，
                 // 正序遍历会漏项。
@@ -138,13 +136,14 @@ namespace DigitalStorage.HarmonyPatches
                     Thing t = owner[k];
                     if (t == null || t.Destroyed || t.def != def) continue;
 
-                    // 已被别人预订的料不抢（原版搬运工 / 本 mod 自己派出去的取料 job）。
-                    if (resMgr != null && resMgr.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
+                    // 已被别人预订的料不抢（检查源核心所在地图的 ReservationManager）
+                    if (coreRes != null && coreRes.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
+
+                    int free = UniversalStorageCore.GetAvailableStackCount(t);
+                    if (free <= 0) continue;
 
                     int before = t.stackCount;
-                    if (before <= 0) continue;
-
-                    owner.TryTransferToContainer(t, dest, Math.Min(need, before), true);
+                    owner.TryTransferToContainer(t, dest, Math.Min(need, free), true);
 
                     // 【不能信返回值】canMerge=true 时拆出来的那件会被并进 dest 里已有的堆并销毁 ⇒
                     // 返回 0，但东西确实搬到了。从源侧算实际搬走的量（同 ContainerAutoLoader）。

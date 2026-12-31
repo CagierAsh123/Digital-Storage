@@ -275,7 +275,12 @@ namespace DigitalStorage.UI
                         case 0:   // 选中核心建筑
                         {
                             Building_StorageCore core0 = FirstCore(comp.parent.Map);
-                            if (core0 != null) { Find.Selector.ClearSelection(); Find.Selector.Select(core0, false, false); Close(); }
+                            if (core0 != null)
+                            {
+                                if (core0.Map != Find.CurrentMap) CameraJumper.TryJumpAndSelect(core0);
+                                else { Find.Selector.ClearSelection(); Find.Selector.Select(core0, false, false); }
+                                Close();
+                            }
                             break;
                         }
                     }
@@ -528,22 +533,20 @@ if (i == 1) TreeGlyph(new Rect(b.x + 4f, b.y + 4f, 15f, 15f));   // ★ 15×15�
         private static List<KeyValuePair<ThingDef, int>> CoreItems(Map map)
         {
             Dictionary<ThingDef, int> dict = new Dictionary<ThingDef, int>();
-            List<Building_StorageCore> cores = CoreFinder.AllUsableCores(map);
-            if (cores != null)
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectUsableCoresLocalFirst(map, cores);
+            for (int i = 0; i < cores.Count; i++)
             {
-                for (int i = 0; i < cores.Count; i++)
+                Building_StorageCore core = cores[i];
+                if (core == null) continue;
+                ThingOwner held = core.GetDirectlyHeldThings();
+                if (held == null) continue;
+                for (int k = 0; k < held.Count; k++)
                 {
-                    Building_StorageCore core = cores[i];
-                    if (core == null) continue;
-                    ThingOwner held = core.GetDirectlyHeldThings();
-                    if (held == null) continue;
-                    for (int k = 0; k < held.Count; k++)
-                    {
-                        Thing t = held[k];
-                        if (t == null || t.def == null) continue;
-                        int n; dict.TryGetValue(t.def, out n);
-                        dict[t.def] = n + t.stackCount;
-                    }
+                    Thing t = held[k];
+                    if (t == null || t.def == null) continue;
+                    int n; dict.TryGetValue(t.def, out n);
+                    dict[t.def] = n + t.stackCount;
                 }
             }
             List<KeyValuePair<ThingDef, int>> list = new List<KeyValuePair<ThingDef, int>>(dict);
@@ -1241,9 +1244,9 @@ if (i == 1) TreeGlyph(new Rect(b.x + 4f, b.y + 4f, 15f, 15f));   // ★ 15×15�
 
         private static Building_StorageCore FirstCore(Map map)
         {
-            if (map == null) return null;
-            List<Building_StorageCore> cores = CoreFinder.AllUsableCores(map);
-            return (cores != null && cores.Count > 0) ? cores[0] : null;
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectUsableCoresLocalFirst(map, cores);
+            return cores.Count > 0 ? cores[0] : null;
         }
 
         /// <summary>B5：六个筛选按钮的悬停说明。</summary>
@@ -1264,8 +1267,8 @@ if (i == 1) TreeGlyph(new Rect(b.x + 4f, b.y + 4f, 15f, 15f));   // ★ 15×15�
         private void TakeFromCore(Map map, ThingDef def, int count)
         {
             if (map == null || def == null || count <= 0) return;
-            List<Building_StorageCore> cores = CoreFinder.AllUsableCores(map);
-            if (cores == null) return;
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(map, true, cores);
             int left = count;
             IntVec3 cell = (comp != null && comp.parent != null) ? comp.parent.Position : map.Center;
             for (int i = 0; i < cores.Count && left > 0; i++)

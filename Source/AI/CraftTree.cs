@@ -24,6 +24,7 @@
 using System;
 using System.Collections.Generic;
 using DigitalStorage.Components;
+using DigitalStorage.Core;
 using RimWorld;
 using UnityEngine;
 using Verse;
@@ -133,9 +134,8 @@ namespace DigitalStorage.AI
         public static Dictionary<ThingDef, int> CoreStock(Map map)
         {
             Dictionary<ThingDef, int> d = new Dictionary<ThingDef, int>();
-            if (map == null) return d;
-            List<Building_StorageCore> cores = CoreFinder.AllUsableCores(map);
-            if (cores == null) return d;
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectUsableCoresLocalFirst(map, cores);
             for (int i = 0; i < cores.Count; i++)
             {
                 Building_StorageCore core = cores[i];

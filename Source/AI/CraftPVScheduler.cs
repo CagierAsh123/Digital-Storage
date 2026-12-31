@@ -454,35 +454,43 @@ namespace DigitalStorage.AI
 
         public static void NotifyCoreItemAdded(Map map, ThingDef addedDef)
         {
-            HashSet<CompBillAutomation> proxies;
-            if (map == null || addedDef == null || !ProxiesByMap.TryGetValue(map, out proxies) || proxies.Count == 0)
+            if (addedDef == null || ProxiesByMap.Count == 0)
             {
                 return;
             }
             int now = (Find.TickManager != null) ? Find.TickManager.TicksGame : 0;
-            foreach (CompBillAutomation proxy in proxies)
+            foreach (KeyValuePair<Map, HashSet<CompBillAutomation>> kv in ProxiesByMap)
             {
-                Thing parent = (proxy != null) ? proxy.parent : null;
-                if (parent == null || parent.Destroyed || !parent.Spawned || parent.Map != map)
+                Map proxyMap = kv.Key;
+                HashSet<CompBillAutomation> proxies = kv.Value;
+                if (proxyMap == null || proxies == null || proxies.Count == 0)
                 {
                     continue;
                 }
-                List<CraftPlan> plans = proxy.PlansInternal;
-                if (plans == null)
+                foreach (CompBillAutomation proxy in proxies)
                 {
-                    continue;
-                }
-                for (int i = 0; i < plans.Count; i++)
-                {
-                    CraftPlan plan = plans[i];
-                    PlanState st;
-                    if (plan == null || !PlanStates.TryGetValue(plan, out st) || st.NextProbeTick <= now)
+                    Thing parent = (proxy != null) ? proxy.parent : null;
+                    if (parent == null || parent.Destroyed || !parent.Spawned || parent.Map != proxyMap)
                     {
                         continue;
                     }
-                    if (plan.recipe != null && RecipeAcceptsDef(plan.recipe, addedDef))
+                    List<CraftPlan> plans = proxy.PlansInternal;
+                    if (plans == null)
                     {
-                        st.Wake();
+                        continue;
+                    }
+                    for (int i = 0; i < plans.Count; i++)
+                    {
+                        CraftPlan plan = plans[i];
+                        PlanState st;
+                        if (plan == null || !PlanStates.TryGetValue(plan, out st) || st.NextProbeTick <= now)
+                        {
+                            continue;
+                        }
+                        if (plan.recipe != null && RecipeAcceptsDef(plan.recipe, addedDef))
+                        {
+                            st.Wake();
+                        }
                     }
                 }
             }

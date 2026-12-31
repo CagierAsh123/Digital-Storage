@@ -35,7 +35,7 @@ namespace DigitalStorage.HarmonyPatches
             try
             {
                 additions = new List<Thing>();
-                foreach (Thing thing in DigitalStorageTradeUtility.CoreContents(map, trader))
+                foreach (Thing thing in DigitalStorageTradeUtility.CoreContentsGlobal(map, trader))
                 {
                     if (thing != null && yielded.Add(thing)) additions.Add(thing);
                 }
@@ -178,16 +178,36 @@ namespace DigitalStorage.HarmonyPatches
             }
         }
 
+        internal static IEnumerable<Thing> CoreContentsGlobal(Map preferredMap, ITrader trader)
+        {
+            if (preferredMap != null)
+            {
+                foreach (Thing thing in CoreContents(preferredMap, trader))
+                {
+                    yield return thing;
+                }
+            }
+            List<Map> maps = Find.Maps;
+            if (maps == null) yield break;
+            for (int m = 0; m < maps.Count; m++)
+            {
+                Map other = maps[m];
+                if (other == null || other == preferredMap) continue;
+                foreach (Thing thing in CoreContents(other, trader))
+                {
+                    yield return thing;
+                }
+            }
+        }
+
         internal static Thing PaymentThing(Thing groundThing, ThingDef resDef, Map map, TradeShip trader)
         {
             if (groundThing != null) return groundThing;
-            List<IHaulSource> sources = map?.haulDestinationManager?.AllHaulSourcesListForReading;
-            if (sources == null) return null;
-            for (int i = 0; i < sources.Count; i++)
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(map, true, cores);
+            for (int i = 0; i < cores.Count; i++)
             {
-                Building_StorageCore core = sources[i] as Building_StorageCore;
-                if (core == null || !UniversalStorageCore.IsCoreOwnedByPlayer(core) || !core.IsUsableNow || !core.HaulSourceEnabled) continue;
-                ThingOwner held = core.GetDirectlyHeldThings();
+                ThingOwner held = cores[i].GetDirectlyHeldThings();
                 if (held == null) continue;
                 for (int j = 0; j < held.Count; j++)
                 {

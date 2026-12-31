@@ -674,7 +674,10 @@ namespace DigitalStorage.AI
                 if (t == null || t.Destroyed) return false;
 
                 Building_StorageCore core = t.ParentHolder as Building_StorageCore;
-                if (core == null || core.Map != map) return false;   // 地上的 / 别的图的 / 书架衣架里的
+                if (core == null || !core.IsUsableNow || !core.HaulSourceEnabled || !UniversalStorageCore.IsCoreOwnedByPlayer(core))
+                {
+                    return false;   // 地上的 / 书架衣架里的 / 不可用或非玩家核心
+                }
 
                 int need = (job.countQueue != null && i < job.countQueue.Count)
                     ? job.countQueue[i]
@@ -710,20 +713,22 @@ namespace DigitalStorage.AI
 
         [ThreadStatic]
         private static List<Thing> tmpFallbackStacks;
+        [ThreadStatic]
+        private static List<Building_StorageCore> tmpAllocCores;
 
         private static bool AllocateIndexed(CraftLine owner, Map map, ThingDef def, int need, Thing preferred,
             List<Thing> picked, List<int> nums, out bool blocked)
         {
             blocked = false;
 
-            // P2-2: CSMA/CA NAV —— 尊重同图建造/超凡代理当前持有的材料租约，避免跨代理双订抢料抖动
+            // P2-2: CSMA/CA NAV —— 尊重同图建造/超凡代理当前持有的材料租约，按全局可用核心库存评估余量
             int navReserved = CrossProxyMaterialLease.ReservedCount(map, def);
             if (navReserved > 0)
             {
-                int totalFreeOnMap = CoreInventoryIndex.CountFreeOnMap(map, def);
-                if (totalFreeOnMap - navReserved < need)
+                int totalFreeGlobal = CoreInventoryIndex.CountFreeGlobal(map, def);
+                if (totalFreeGlobal - navReserved < need)
                 {
-                    if (totalFreeOnMap >= need) blocked = true;
+                    if (totalFreeGlobal >= need) blocked = true;
                     return false;
                 }
             }
@@ -743,10 +748,15 @@ namespace DigitalStorage.AI
             }
             if (need <= 0) return true;
 
-            List<IHaulSource> sources = (map != null && map.haulDestinationManager != null)
-                ? map.haulDestinationManager.AllHaulSourcesListForReading
-                : null;
-            if (def == null || sources == null || sources.Count == 0)
+            if (def == null)
+            {
+                if (CraftIngredientClaims.HasOtherOwner(preferred, owner)) blocked = true;
+                return false;
+            }
+
+            if (tmpAllocCores == null) tmpAllocCores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(map, true, tmpAllocCores);
+            if (tmpAllocCores.Count == 0)
             {
                 if (CraftIngredientClaims.HasOtherOwner(preferred, owner)) blocked = true;
                 return false;
@@ -756,47 +766,54 @@ namespace DigitalStorage.AI
             tmpFallbackStacks.Clear();
             try
             {
-                for (int s = 0; s < sources.Count; s++)
+                // 本图核心优先，本图凑不齐再从跨图核心补齐
+                for (int pass = 0; pass < 2 && need > 0; pass++)
                 {
-                    Building_StorageCore core = sources[s] as Building_StorageCore;
-                    if (core == null || !core.HaulSourceEnabled || !core.Spawned || core.Destroyed) continue;
-                    List<Thing> stacks = CoreInventoryIndex.GetStacksOfDef(core, def);
-                    for (int i = 0; i < stacks.Count; i++)
+                    bool wantLocal = pass == 0;
+                    tmpFallbackStacks.Clear();
+                    for (int s = 0; s < tmpAllocCores.Count; s++)
                     {
-                        Thing t = stacks[i];
-                        if (t != null && !t.Destroyed && t.stackCount > 0 && !ReferenceEquals(t, preferred) && t.ParentHolder == core)
+                        Building_StorageCore core = tmpAllocCores[s];
+                        if ((core.Map == map) != wantLocal) continue;
+                        List<Thing> stacks = CoreInventoryIndex.GetStacksOfDef(core, def);
+                        for (int i = 0; i < stacks.Count; i++)
                         {
-                            tmpFallbackStacks.Add(t);
+                            Thing t = stacks[i];
+                            if (t != null && !t.Destroyed && t.stackCount > 0 && !ReferenceEquals(t, preferred) && t.ParentHolder == core)
+                            {
+                                tmpFallbackStacks.Add(t);
+                            }
                         }
                     }
-                }
 
-                if (tmpFallbackStacks.Count > 1)
-                {
-                    tmpFallbackStacks.Sort(delegate(Thing a, Thing b) { return b.stackCount.CompareTo(a.stackCount); });
-                }
-
-                for (int i = 0; i < tmpFallbackStacks.Count && need > 0; i++)
-                {
-                    Thing t = tmpFallbackStacks[i];
-                    int free = CraftIngredientClaims.FreeAmountOf(t);
-                    if (free <= 0)
+                    if (tmpFallbackStacks.Count > 1)
                     {
-                        if (CraftIngredientClaims.ClaimedTotal(t) > 0) blocked = true;
-                        continue;
+                        tmpFallbackStacks.Sort(delegate(Thing a, Thing b) { return b.stackCount.CompareTo(a.stackCount); });
                     }
 
-                    int take = (free < need) ? free : need;
-                    if (!CraftIngredientClaims.TryClaim(t, owner, take)) continue;
+                    for (int i = 0; i < tmpFallbackStacks.Count && need > 0; i++)
+                    {
+                        Thing t = tmpFallbackStacks[i];
+                        int free = CraftIngredientClaims.FreeAmountOf(t);
+                        if (free <= 0)
+                        {
+                            if (CraftIngredientClaims.ClaimedTotal(t) > 0) blocked = true;
+                            continue;
+                        }
 
-                    picked.Add(t);
-                    nums.Add(take);
-                    need -= take;
+                        int take = (free < need) ? free : need;
+                        if (!CraftIngredientClaims.TryClaim(t, owner, take)) continue;
+
+                        picked.Add(t);
+                        nums.Add(take);
+                        need -= take;
+                    }
                 }
             }
             finally
             {
                 tmpFallbackStacks.Clear();
+                tmpAllocCores.Clear();
             }
 
             if (need > 0 && CraftIngredientClaims.HasOtherOwner(preferred, owner)) blocked = true;

@@ -193,19 +193,12 @@ namespace DigitalStorage.AI
 
         private static bool FillAvail(Ctx ctx)
         {
-            List<IHaulSource> sources = (ctx.map != null && ctx.map.haulDestinationManager != null)
-                ? ctx.map.haulDestinationManager.AllHaulSourcesListForReading
-                : null;
-            if (sources == null || sources.Count == 0) return false;
-
-            for (int i = 0; i < sources.Count; i++)
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(ctx.map, true, cores);
+            for (int i = 0; i < cores.Count; i++)
             {
-                Building_StorageCore core = sources[i] as Building_StorageCore;
-                if (core != null && core.HaulSourceEnabled && core.Spawned && !core.Destroyed)
-                {
-                    ThingOwner held = core.GetDirectlyHeldThings();
-                    if (held != null && held.Count > 0) return true;
-                }
+                ThingOwner held = cores[i].GetDirectlyHeldThings();
+                if (held != null && held.Count > 0) return true;
             }
             return false;
         }
@@ -322,38 +315,54 @@ namespace DigitalStorage.AI
             if (ctx.avail.TryGetValue(def, out n)) return n;
 
             int totalFree = 0;
-            List<Thing> list = null;
-            List<IHaulSource> sources = (ctx.map != null && ctx.map.haulDestinationManager != null)
-                ? ctx.map.haulDestinationManager.AllHaulSourcesListForReading
-                : null;
-            if (sources != null)
+            List<Thing> localList = null;
+            List<Thing> remoteList = null;
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(ctx.map, true, cores);
+            for (int s = 0; s < cores.Count; s++)
             {
-                for (int s = 0; s < sources.Count; s++)
+                Building_StorageCore core = cores[s];
+                bool isLocal = core.Map == ctx.map;
+                List<Thing> coreStacks = CoreInventoryIndex.GetStacksOfDef(core, def);
+                for (int i = 0; i < coreStacks.Count; i++)
                 {
-                    Building_StorageCore core = sources[s] as Building_StorageCore;
-                    if (core == null || !core.HaulSourceEnabled || !core.Spawned || core.Destroyed || core.Map != ctx.map)
+                    Thing t = coreStacks[i];
+                    if (t == null || t.Destroyed || t.stackCount <= 0 || t.ParentHolder != core) continue;
+                    totalFree += CraftIngredientClaims.FreeAmountOf(t);
+                    if (isLocal)
                     {
-                        continue;
+                        if (localList == null) localList = new List<Thing>(4);
+                        localList.Add(t);
                     }
-                    List<Thing> coreStacks = CoreInventoryIndex.GetStacksOfDef(core, def);
-                    for (int i = 0; i < coreStacks.Count; i++)
+                    else
                     {
-                        Thing t = coreStacks[i];
-                        if (t == null || t.Destroyed || t.stackCount <= 0 || t.ParentHolder != core) continue;
-                        totalFree += CraftIngredientClaims.FreeAmountOf(t);
-                        if (list == null) list = new List<Thing>(4);
-                        list.Add(t);
+                        if (remoteList == null) remoteList = new List<Thing>(4);
+                        remoteList.Add(t);
                     }
                 }
             }
 
-            if (list != null)
+            if (localList != null && localList.Count > 1)
             {
-                if (list.Count > 1)
+                localList.Sort(delegate(Thing a, Thing b) { return b.stackCount.CompareTo(a.stackCount); });
+            }
+            if (remoteList != null && remoteList.Count > 1)
+            {
+                remoteList.Sort(delegate(Thing a, Thing b) { return b.stackCount.CompareTo(a.stackCount); });
+            }
+            if (localList != null || remoteList != null)
+            {
+                List<Thing> combined;
+                if (localList != null && remoteList != null)
                 {
-                    list.Sort(delegate(Thing a, Thing b) { return b.stackCount.CompareTo(a.stackCount); });
+                    localList.AddRange(remoteList);
+                    combined = localList;
                 }
-                ctx.stacks[def] = list;
+                else
+                {
+                    combined = localList ?? remoteList;
+                }
+                ctx.stacks[def] = combined;
             }
             int navReserved = CrossProxyMaterialLease.ReservedCount(ctx.map, def);
             if (navReserved > 0)

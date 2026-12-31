@@ -291,16 +291,30 @@ namespace DigitalStorage.AI
 
         internal static void NotifyMaterialArrived(Map map, ThingDef def)
         {
-            if (map == null || def == null) return;
-            DigitalWorkerScheduler.WakeMap(map);
-            MapEventState st;
-            if (def == ThingDefOf.Dye && States.TryGetValue(map, out st))
+            if (def == null) return;
+            int now = Find.TickManager != null ? Find.TickManager.TicksGame : 0;
+            bool isDye = def == ThingDefOf.Dye;
+            List<Map> maps = Find.Maps;
+            if (maps != null && maps.Count > 0)
             {
-                int now = Find.TickManager != null ? Find.TickManager.TicksGame : 0;
-                foreach (KeyValuePair<WorkGiver, SpatialChunkBitmap> kv in st.ChunkBitmaps)
+                for (int i = 0; i < maps.Count; i++)
                 {
-                    if (kv.Key is WorkGiver_PaintFloor) kv.Value.MarkAllDirty(now);
+                    Map m = maps[i];
+                    if (m == null) continue;
+                    DigitalWorkerScheduler.WakeMap(m);
+                    MapEventState st;
+                    if (isDye && States.TryGetValue(m, out st))
+                    {
+                        foreach (KeyValuePair<WorkGiver, SpatialChunkBitmap> kv in st.ChunkBitmaps)
+                        {
+                            if (kv.Key is WorkGiver_PaintFloor) kv.Value.MarkAllDirty(now);
+                        }
+                    }
                 }
+            }
+            else if (map != null)
+            {
+                DigitalWorkerScheduler.WakeMap(map);
             }
         }
     }

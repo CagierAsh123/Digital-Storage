@@ -314,6 +314,32 @@ namespace DigitalStorage.Core
             return total;
         }
 
+        [ThreadStatic]
+        private static List<Building_StorageCore> tmpFreeCores;
+
+        public static int CountFreeGlobal(Map localMap, ThingDef def)
+        {
+            if (def == null) return 0;
+            if (tmpFreeCores == null) tmpFreeCores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(localMap, true, tmpFreeCores);
+            int total = 0;
+            for (int s = 0; s < tmpFreeCores.Count; s++)
+            {
+                Building_StorageCore core = tmpFreeCores[s];
+                List<Thing> stacks = GetStacksOfDef(core, def);
+                for (int i = 0; i < stacks.Count; i++)
+                {
+                    Thing t = stacks[i];
+                    if (t != null && !t.Destroyed && t.stackCount > 0 && t.ParentHolder == core)
+                    {
+                        total += CraftIngredientClaims.FreeAmountOf(t);
+                    }
+                }
+            }
+            tmpFreeCores.Clear();
+            return total;
+        }
+
         public static int CountFreeOnMap(Map map, ThingDef def)
         {
             List<IHaulSource> sources = (map != null && map.haulDestinationManager != null)

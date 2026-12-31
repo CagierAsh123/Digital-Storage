@@ -150,7 +150,7 @@ namespace DigitalStorage.Core
         internal static void CollectEnabledCores(Map localMap, bool includeRemote, List<Building_StorageCore> outCores)
         {
             outCores.Clear();
-            AppendMapCores(localMap, outCores);
+            AppendMapCores(localMap, true, outCores);
             if (!includeRemote)
             {
                 return;
@@ -165,12 +165,101 @@ namespace DigitalStorage.Core
                 Map m = maps[i];
                 if (m != null && m != localMap)
                 {
-                    AppendMapCores(m, outCores);
+                    AppendMapCores(m, true, outCores);
                 }
             }
         }
 
-        private static void AppendMapCores(Map map, List<Building_StorageCore> outCores)
+        internal static void CollectUsableCoresLocalFirst(Map localMap, List<Building_StorageCore> outCores)
+        {
+            outCores.Clear();
+            AppendMapCores(localMap, false, outCores);
+            List<Map> maps = Find.Maps;
+            if (maps == null)
+            {
+                return;
+            }
+            for (int i = 0; i < maps.Count; i++)
+            {
+                Map m = maps[i];
+                if (m != null && m != localMap)
+                {
+                    AppendMapCores(m, false, outCores);
+                }
+            }
+        }
+
+        internal static void CollectDestinationCoresLocalFirst(Map localMap, IntVec3 anchor, List<Building_StorageCore> outCores)
+        {
+            outCores.Clear();
+            List<Building_StorageCore> remote = null;
+            List<Map> maps = Find.Maps;
+            if (maps != null)
+            {
+                for (int m = 0; m < maps.Count; m++)
+                {
+                    Map map = maps[m];
+                    if (map == null || map.haulDestinationManager == null) continue;
+                    List<IHaulSource> sources = map.haulDestinationManager.AllHaulSourcesListForReading;
+                    if (sources == null) continue;
+                    for (int i = 0; i < sources.Count; i++)
+                    {
+                        Building_StorageCore core = sources[i] as Building_StorageCore;
+                        if (core == null || !IsCoreOwnedByPlayer(core) || !core.IsUsableNow || !core.HaulDestinationEnabled)
+                        {
+                            continue;
+                        }
+                        if (map == localMap)
+                        {
+                            outCores.Add(core);
+                        }
+                        else
+                        {
+                            if (remote == null) remote = new List<Building_StorageCore>(4);
+                            remote.Add(core);
+                        }
+                    }
+                }
+            }
+
+            if (outCores.Count > 1)
+            {
+                outCores.Sort(delegate (Building_StorageCore a, Building_StorageCore b)
+                {
+                    StorageSettings sa = a.GetStoreSettings();
+                    StorageSettings sb = b.GetStoreSettings();
+                    int pa = sa != null ? (int)sa.Priority : (int)StoragePriority.Normal;
+                    int pb = sb != null ? (int)sb.Priority : (int)StoragePriority.Normal;
+                    int prioCmp = pb.CompareTo(pa);
+                    if (prioCmp != 0) return prioCmp;
+                    if (anchor.IsValid)
+                    {
+                        int da = (a.Position - anchor).LengthHorizontalSquared;
+                        int db = (b.Position - anchor).LengthHorizontalSquared;
+                        return da.CompareTo(db);
+                    }
+                    return 0;
+                });
+            }
+
+            if (remote != null)
+            {
+                if (remote.Count > 1)
+                {
+                    remote.Sort(delegate (Building_StorageCore a, Building_StorageCore b)
+                    {
+                        StorageSettings sa = a.GetStoreSettings();
+                        StorageSettings sb = b.GetStoreSettings();
+                        int pa = sa != null ? (int)sa.Priority : (int)StoragePriority.Normal;
+                        int pb = sb != null ? (int)sb.Priority : (int)StoragePriority.Normal;
+                        return pb.CompareTo(pa);
+                    });
+                }
+                outCores.AddRange(remote);
+            }
+        }
+
+        private static void AppendMapCores(Map map, bool requireHaulSourceEnabled, List<Building_StorageCore> outCores)
         {
             if (map == null || map.haulDestinationManager == null)
             {
@@ -184,7 +273,8 @@ namespace DigitalStorage.Core
             for (int i = 0; i < sources.Count; i++)
             {
                 Building_StorageCore core = sources[i] as Building_StorageCore;
-                if (core != null && IsCoreOwnedByPlayer(core) && core.IsUsableNow && core.HaulSourceEnabled)
+                if (core != null && IsCoreOwnedByPlayer(core) && core.IsUsableNow
+                    && (!requireHaulSourceEnabled || core.HaulSourceEnabled))
                 {
                     outCores.Add(core);
                 }

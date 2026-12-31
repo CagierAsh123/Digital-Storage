@@ -33,6 +33,9 @@ namespace DigitalStorage.Compatibility
             applied += TryInstall("DMS", delegate { return Patch_DMS.Apply(harmony); });
             applied += TryInstall("Fortified", delegate { return Patch_Fortified.Apply(harmony); });
             applied += TryInstall("Exosuit", delegate { return Patch_Exosuit.Apply(harmony); });
+            applied += TryInstall("ModSubcoreScanners", delegate { return Patch_ModSubcoreScanners.Apply(harmony); });
+            applied += TryInstall("VREAndroids", delegate { return Patch_VREAndroids.Apply(harmony); });
+            applied += TryInstall("Rimatomics", delegate { return Patch_Rimatomics.Apply(harmony); });
             InstalledCount = applied;
         }
 
@@ -1183,6 +1186,653 @@ namespace DigitalStorage.Compatibility
                 return false;
             }
             return true;
+        }
+    }
+
+    /// <summary>
+    /// 通用适配所有继承 <see cref="Building_Enterable"/> 且自带 <c>subcoreScannerFixedIngredients</c> 的第三方扫描仪建筑
+    /// （如 Vanilla Races Expanded - Android 的人格分析仪 <c>Building_SubcorePolyanalyzer</c>）。
+    /// 不硬编码具体 Mod 类型：启动时按结构特征自动发现并挂载 15-tick 错相直供（支持本图优先 + 跨图核心）。
+    /// </summary>
+    internal static class Patch_ModSubcoreScanners
+    {
+        private sealed class ScannerAdapter
+        {
+            public Func<object, SubcoreScannerState> GetState;
+            public Func<object, ThingDef, int> GetRequiredCountOf;
+        }
+
+        private static readonly Dictionary<Type, ScannerAdapter> Adapters = new Dictionary<Type, ScannerAdapter>();
+
+        internal static int Apply(Harmony harmony)
+        {
+            Adapters.Clear();
+            List<Type> subtypes = GenTypes.AllSubclassesNonAbstract(typeof(Building_Enterable));
+            if (subtypes == null || subtypes.Count == 0)
+            {
+                return 0;
+            }
+
+            HarmonyMethod tickPostfix = new HarmonyMethod(typeof(Patch_ModSubcoreScanners), nameof(ScannerTick_Postfix));
+            int patched = 0;
+
+            for (int i = 0; i < subtypes.Count; i++)
+            {
+                Type t = subtypes[i];
+                if (t == null || typeof(Building_SubcoreScanner).IsAssignableFrom(t))
+                {
+                    continue;
+                }
+                try
+                {
+                    PropertyInfo stateProp = AccessTools.Property(t, "State");
+                    if (stateProp == null || stateProp.PropertyType != typeof(SubcoreScannerState) || stateProp.GetGetMethod(true) == null)
+                    {
+                        continue;
+                    }
+                    MethodInfo reqMethod = AccessTools.Method(t, "GetRequiredCountOf", new[] { typeof(ThingDef) });
+                    if (reqMethod == null || reqMethod.ReturnType != typeof(int))
+                    {
+                        continue;
+                    }
+                    MethodInfo tickMethod = AccessTools.DeclaredMethod(t, "Tick", Type.EmptyTypes)
+                        ?? AccessTools.DeclaredMethod(t, "TickInterval", new[] { typeof(int) });
+                    if (tickMethod == null)
+                    {
+                        continue;
+                    }
+
+                    MethodInfo stateGetter = stateProp.GetGetMethod(true);
+                    Adapters[t] = new ScannerAdapter
+                    {
+                        GetState = delegate (object obj) { return (SubcoreScannerState)stateGetter.Invoke(obj, null); },
+                        GetRequiredCountOf = delegate (object obj, ThingDef def) { return (int)reqMethod.Invoke(obj, new object[] { def }); }
+                    };
+                    harmony.Patch(tickMethod, postfix: tickPostfix);
+                    patched++;
+                }
+                catch (Exception ex)
+                {
+                    Log.ErrorOnce("[DigitalStorage] 扫描仪通用直供适配跳过 " + t.FullName + " :: " + ex, t.GetHashCode() ^ 0x51C0DE);
+                }
+            }
+
+            return patched;
+        }
+
+        private static void ScannerTick_Postfix(Building_Enterable __instance)
+        {
+            if (__instance == null || !__instance.Spawned || Find.TickManager == null)
+            {
+                return;
+            }
+            if ((Find.TickManager.TicksGame + __instance.thingIDNumber) % 15 != 0)
+            {
+                return;
+            }
+
+            ScannerAdapter adapter;
+            if (!Adapters.TryGetValue(__instance.GetType(), out adapter))
+            {
+                return;
+            }
+            List<IngredientCount> required = __instance.def != null && __instance.def.building != null
+                ? __instance.def.building.subcoreScannerFixedIngredients
+                : null;
+            if (required == null || required.Count == 0)
+            {
+                return;
+            }
+            if (adapter.GetState(__instance) != SubcoreScannerState.WaitingForIngredients)
+            {
+                return;
+            }
+
+            Map map = __instance.Map;
+            if (map == null)
+            {
+                return;
+            }
+            ReservationManager resMgr = map.reservationManager;
+            if (resMgr != null && resMgr.IsReservedByAnyoneOf(__instance, Faction.OfPlayer))
+            {
+                return;
+            }
+            ThingOwner dest = __instance.GetDirectlyHeldThings();
+            if (dest == null)
+            {
+                return;
+            }
+
+            List<Building_StorageCore> cores = null;
+            for (int i = 0; i < required.Count; i++)
+            {
+                ThingDef def = required[i] != null ? required[i].FixedIngredient : null;
+                if (def == null)
+                {
+                    continue;
+                }
+                int need = adapter.GetRequiredCountOf(__instance, def);
+                if (need <= 0)
+                {
+                    continue;
+                }
+                if (cores == null)
+                {
+                    cores = CoreSupply.CoresNearestFirst(map, __instance.Position);
+                    if (cores.Count == 0)
+                    {
+                        return;
+                    }
+                }
+                TransferIngredientFromCores(cores, dest, def, need);
+            }
+        }
+
+        private static void TransferIngredientFromCores(List<Building_StorageCore> cores, ThingOwner dest, ThingDef def, int need)
+        {
+            for (int c = 0; c < cores.Count && need > 0; c++)
+            {
+                Building_StorageCore core = cores[c];
+                if (core == null || !core.IsUsableNow || !core.HaulSourceEnabled)
+                {
+                    continue;
+                }
+                ThingOwner owner = core.GetDirectlyHeldThings();
+                if (owner == null)
+                {
+                    continue;
+                }
+                ReservationManager coreRes = core.Map != null ? core.Map.reservationManager : null;
+                for (int k = owner.Count - 1; k >= 0 && need > 0; k--)
+                {
+                    Thing t = owner[k];
+                    if (t == null || t.Destroyed || t.def != def)
+                    {
+                        continue;
+                    }
+                    if (coreRes != null && coreRes.IsReservedByAnyoneOf(t, Faction.OfPlayer))
+                    {
+                        continue;
+                    }
+                    int free = UniversalStorageCore.GetAvailableStackCount(t);
+                    if (free <= 0)
+                    {
+                        continue;
+                    }
+                    int before = t.stackCount;
+                    owner.TryTransferToContainer(t, dest, Math.Min(need, free), true);
+                    int moved = owner.Contains(t) ? before - t.stackCount : before;
+                    if (moved > 0)
+                    {
+                        need -= moved;
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 软兼容 Vanilla Races Expanded - Android 的仿生人制造站（<c>Building_AndroidCreationStation</c>）：
+    /// 其 <c>AndroidCreationUtility.TryFindBestIngredientsHelper</c> 仅扫描本图地面 <c>Spawned</c> 散落物且
+    /// <c>WorkGiver_CreateAndroid</c> 对选中的材料做 <c>CanReserveAndReach</c> 校验，导致无法调用数字存储核心（含跨图核心）材料。
+    /// 在原版 <c>JobOnThing</c> 返回 null 时，按「本图地面 + 本图核心 → 跨图核心」兜底匹配材料，由既有 <c>StartJob</c> JIT 落地机制自动取物。
+    /// </summary>
+    internal static class Patch_VREAndroids
+    {
+        private delegate bool TryFindInSetNoMixDelegate(
+            List<Thing> availableThings,
+            List<IngredientCount> ingredients,
+            List<ThingCount> chosen,
+            IntVec3 rootCell,
+            bool alreadySorted,
+            List<IngredientCount> missingIngredients,
+            Bill bill);
+
+        private static Type stationType;
+        private static FieldInfo curProjectField;
+        private static FieldInfo unfinishedField;
+        private static FieldInfo workDoneField;
+        private static MethodInfo readyMethod;
+        private static MethodInfo requiredMethod;
+        private static FieldInfo createJobDefField;
+        private static TryFindInSetNoMixDelegate tryFindInSetNoMix;
+
+        internal static int Apply(Harmony harmony)
+        {
+            Type wgType = AccessTools.TypeByName("VREAndroids.WorkGiver_CreateAndroid");
+            stationType = AccessTools.TypeByName("VREAndroids.Building_AndroidCreationStation");
+            Type defOfType = AccessTools.TypeByName("VREAndroids.VREA_DefOf");
+            if (wgType == null || stationType == null || defOfType == null)
+            {
+                return 0;
+            }
+
+            MethodInfo jobOnThing = AccessTools.Method(wgType, "JobOnThing", new[] { typeof(Pawn), typeof(Thing), typeof(bool) });
+            curProjectField = AccessTools.Field(stationType, "curAndroidProject");
+            unfinishedField = AccessTools.Field(stationType, "unfinishedAndroid");
+            workDoneField = AccessTools.Field(stationType, "currentWorkAmountDone");
+            readyMethod = AccessTools.Method(stationType, "ReadyForAssembling", new[] { typeof(Pawn), typeof(string).MakeByRefType() });
+            requiredMethod = AccessTools.Method(stationType, "RequiredIngredients", Type.EmptyTypes);
+            createJobDefField = AccessTools.Field(defOfType, "VREA_CreateAndroid");
+
+            MethodInfo noMix = AccessTools.Method(typeof(WorkGiver_DoBill), "TryFindBestIngredientsInSet_NoMixHelper");
+            if (jobOnThing == null || curProjectField == null || unfinishedField == null || workDoneField == null
+                || readyMethod == null || requiredMethod == null || createJobDefField == null || noMix == null)
+            {
+                return 0;
+            }
+
+            tryFindInSetNoMix = AccessTools.MethodDelegate<TryFindInSetNoMixDelegate>(noMix);
+            if (tryFindInSetNoMix == null)
+            {
+                return 0;
+            }
+
+            harmony.Patch(jobOnThing, postfix: new HarmonyMethod(typeof(Patch_VREAndroids), nameof(WorkGiverCreateAndroid_JobOnThing_Postfix)));
+            return 1;
+        }
+
+        private static void WorkGiverCreateAndroid_JobOnThing_Postfix(WorkGiver_Scanner __instance, Pawn pawn, Thing thing, bool forced, ref Job __result)
+        {
+            if (__result != null || pawn == null || thing == null || !stationType.IsInstanceOfType(thing))
+            {
+                return;
+            }
+            if (!UniversalStorageCore.CanPawnUseCore(pawn) || !pawn.Spawned || pawn.Map == null)
+            {
+                return;
+            }
+
+            JobDef createJobDef = createJobDefField.GetValue(null) as JobDef;
+            if (createJobDef == null || (pawn.CurJob != null && pawn.CurJob.def == createJobDef))
+            {
+                return;
+            }
+
+            Danger maxDanger = __instance != null ? __instance.MaxPathDanger(pawn) : Danger.Some;
+            if (!pawn.CanReserveAndReach(thing, PathEndMode.InteractionCell, maxDanger, 1, -1, null, forced))
+            {
+                return;
+            }
+
+            Thing unfinished = unfinishedField.GetValue(thing) as Thing;
+            if (unfinished != null && !pawn.CanReserveAndReach(unfinished, PathEndMode.InteractionCell, maxDanger, 1, -1, null, forced))
+            {
+                return;
+            }
+
+            object[] readyArgs = new object[] { pawn, null };
+            if (!(bool)readyMethod.Invoke(thing, readyArgs))
+            {
+                return;
+            }
+
+            if (curProjectField.GetValue(thing) != null && (float)workDoneField.GetValue(thing) > 0f)
+            {
+                return;
+            }
+
+            IEnumerable<IngredientCount> reqEnum = requiredMethod.Invoke(thing, null) as IEnumerable<IngredientCount>;
+            if (reqEnum == null)
+            {
+                return;
+            }
+            List<IngredientCount> required = new List<IngredientCount>(reqEnum);
+            if (required.Count == 0)
+            {
+                return;
+            }
+
+            Map map = pawn.Map;
+            List<Thing> candidates = new List<Thing>(32);
+            List<ThingCount> chosen = new List<ThingCount>(8);
+
+            // 1. 收集地面可用候选
+            AppendGroundCandidates(map, pawn, maxDanger, required, candidates);
+
+            // 2. 收集本图与跨图可用核心
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(map, true, cores);
+
+            // Pass 1: 地面 + 本图核心
+            AppendCoreCandidates(cores, map, true, pawn, required, candidates);
+            bool solved = candidates.Count > 0 && tryFindInSetNoMix(candidates, required, chosen, thing.Position, false, null, null);
+
+            // Pass 2: 追加跨图核心兜底
+            if (!solved)
+            {
+                int beforeRemote = candidates.Count;
+                AppendCoreCandidates(cores, map, false, pawn, required, candidates);
+                if (candidates.Count > beforeRemote)
+                {
+                    chosen.Clear();
+                    solved = tryFindInSetNoMix(candidates, required, chosen, thing.Position, false, null, null);
+                }
+            }
+
+            if (!solved || chosen.Count == 0)
+            {
+                return;
+            }
+
+            Job job = JobMaker.MakeJob(createJobDef);
+            job.targetA = thing;
+            job.targetQueueB = new List<LocalTargetInfo>(chosen.Count);
+            job.countQueue = new List<int>(chosen.Count);
+            for (int i = 0; i < chosen.Count; i++)
+            {
+                job.targetQueueB.Add(chosen[i].Thing);
+                job.countQueue.Add(chosen[i].Count);
+            }
+            __result = job;
+        }
+
+        private static void AppendGroundCandidates(Map map, Pawn pawn, Danger maxDanger, List<IngredientCount> required, List<Thing> dest)
+        {
+            if (map == null || map.listerThings == null)
+            {
+                return;
+            }
+            HashSet<ThingDef> seenDefs = new HashSet<ThingDef>();
+            for (int i = 0; i < required.Count; i++)
+            {
+                IngredientCount ing = required[i];
+                if (ing == null || ing.filter == null) continue;
+                ThingDef fixedDef = ing.IsFixedIngredient ? ing.FixedIngredient : null;
+                if (fixedDef != null)
+                {
+                    if (!seenDefs.Add(fixedDef)) continue;
+                    List<Thing> list = map.listerThings.ThingsOfDef(fixedDef);
+                    if (list == null) continue;
+                    for (int j = 0; j < list.Count; j++)
+                    {
+                        Thing t = list[j];
+                        if (t != null && t.Spawned && !t.Destroyed && !t.IsForbidden(pawn)
+                            && ing.filter.Allows(t)
+                            && pawn.CanReserveAndReach(t, PathEndMode.Touch, maxDanger, 1, -1, null, false))
+                        {
+                            dest.Add(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        private static void AppendCoreCandidates(List<Building_StorageCore> cores, Map localMap, bool wantLocal, Pawn pawn, List<IngredientCount> required, List<Thing> dest)
+        {
+            HashSet<ThingDef> seenDefs = new HashSet<ThingDef>();
+            for (int c = 0; c < cores.Count; c++)
+            {
+                Building_StorageCore core = cores[c];
+                if ((core.Map == localMap) != wantLocal)
+                {
+                    continue;
+                }
+                if (!UniversalStorageCore.IsCoreAccessibleForPawn(core, pawn))
+                {
+                    continue;
+                }
+                ReservationManager coreRes = core.Map != null ? core.Map.reservationManager : null;
+                seenDefs.Clear();
+                for (int i = 0; i < required.Count; i++)
+                {
+                    IngredientCount ing = required[i];
+                    if (ing == null || ing.filter == null) continue;
+                    ThingDef fixedDef = ing.IsFixedIngredient ? ing.FixedIngredient : null;
+                    if (fixedDef != null)
+                    {
+                        if (!seenDefs.Add(fixedDef)) continue;
+                        List<Thing> stacks = CoreInventoryIndex.GetStacksOfDef(core, fixedDef);
+                        for (int j = 0; j < stacks.Count; j++)
+                        {
+                            Thing t = stacks[j];
+                            if (t == null || t.Destroyed || t.stackCount <= 0 || t.ParentHolder != core) continue;
+                            if (UniversalStorageCore.IsCoreItemBusy(t) || UniversalStorageCore.IsCoreOrItemForbiddenForPawn(t, pawn)) continue;
+                            if (coreRes != null && coreRes.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
+                            if (ing.filter.Allows(t))
+                            {
+                                dest.Add(t);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        ThingOwner held = core.GetDirectlyHeldThings();
+                        if (held == null) continue;
+                        for (int j = 0; j < held.Count; j++)
+                        {
+                            Thing t = held[j];
+                            if (t == null || t.Destroyed || t.stackCount <= 0) continue;
+                            if (UniversalStorageCore.IsCoreItemBusy(t) || UniversalStorageCore.IsCoreOrItemForbiddenForPawn(t, pawn)) continue;
+                            if (coreRes != null && coreRes.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
+                            if (ing.filter.Allows(t))
+                            {
+                                dest.Add(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 软兼容 边缘核能（Rimatomics）使用自定义地面候选集的装载工作：
+    /// 1) 反应堆装填燃料棒（<c>WorkGiver_LoadFuelModule.FindAssembly</c>）
+    /// 2) 钚提取器装填乏燃料棒（<c>WorkGiver_LoadPlutoniumProc.FindAssembly</c>）
+    /// 3) 电磁炮装弹（<c>WorkGiver_LoadMagazine.FindAmmo</c>）
+    /// 地面无可用料时按「本图核心优先 → 跨图可用核心兜底」从 <see cref="CoreInventoryIndex"/> O(1) 检索，
+    /// 严格沿用原 Mod 筛选条件，开工时由既有 <c>StartJob</c> JIT 落地机制自动取出。
+    /// </summary>
+    internal static class Patch_Rimatomics
+    {
+        private static FieldInfo fuelRodsField;
+        private static FieldInfo fuelRodsMoxField;
+        private static Type nuclearFuelType;
+        private static FieldInfo fuelLevelField;
+        private static PropertyInfo fuelMoxProp;
+        private static PropertyInfo fuelReprocessableProp;
+        private static Type fuelFilterType;
+        private static PropertyInfo fuelLifeFilterProp;
+        private static MethodInfo reactorGetStoreSettingsMethod;
+        private static FieldInfo railgunGunField;
+
+        internal static int Apply(Harmony harmony)
+        {
+            Type dubDefType = AccessTools.TypeByName("Rimatomics.DubDef");
+            nuclearFuelType = AccessTools.TypeByName("Rimatomics.Item_NuclearFuel");
+            fuelFilterType = AccessTools.TypeByName("Rimatomics.IFuelFilter");
+            if (dubDefType == null || nuclearFuelType == null || fuelFilterType == null)
+            {
+                return 0;
+            }
+
+            fuelRodsField = AccessTools.Field(dubDefType, "FuelRods");
+            fuelRodsMoxField = AccessTools.Field(dubDefType, "FuelRodsMOX");
+            fuelLevelField = AccessTools.Field(nuclearFuelType, "FuelLevel");
+            fuelMoxProp = AccessTools.Property(nuclearFuelType, "MOX");
+            fuelReprocessableProp = AccessTools.Property(nuclearFuelType, "Reprocessable");
+            fuelLifeFilterProp = AccessTools.Property(fuelFilterType, "FuelLifeFilter");
+            if (fuelRodsField == null || fuelRodsMoxField == null || fuelLevelField == null
+                || fuelMoxProp == null || fuelReprocessableProp == null || fuelLifeFilterProp == null)
+            {
+                return 0;
+            }
+
+            int patched = 0;
+
+            Type wgReactor = AccessTools.TypeByName("Rimatomics.WorkGiver_LoadFuelModule");
+            Type reactorType = AccessTools.TypeByName("Rimatomics.reactorCore");
+            if (wgReactor != null && reactorType != null)
+            {
+                reactorGetStoreSettingsMethod = AccessTools.Method(reactorType, "GetStoreSettings", Type.EmptyTypes);
+                MethodInfo findReactorFuel = AccessTools.Method(wgReactor, "FindAssembly", new[] { typeof(Pawn), reactorType, typeof(bool) });
+                if (reactorGetStoreSettingsMethod != null && findReactorFuel != null)
+                {
+                    harmony.Patch(findReactorFuel, postfix: new HarmonyMethod(typeof(Patch_Rimatomics), nameof(LoadFuelModule_FindAssembly_Postfix)));
+                    patched++;
+                }
+            }
+
+            Type wgProc = AccessTools.TypeByName("Rimatomics.WorkGiver_LoadPlutoniumProc");
+            if (wgProc != null)
+            {
+                MethodInfo findProcFuel = AccessTools.Method(wgProc, "FindAssembly", new[] { typeof(Pawn), typeof(Thing) });
+                if (findProcFuel != null)
+                {
+                    harmony.Patch(findProcFuel, postfix: new HarmonyMethod(typeof(Patch_Rimatomics), nameof(LoadPlutoniumProc_FindAssembly_Postfix)));
+                    patched++;
+                }
+            }
+
+            Type wgMag = AccessTools.TypeByName("Rimatomics.WorkGiver_LoadMagazine");
+            Type railgunType = AccessTools.TypeByName("Rimatomics.Building_Railgun");
+            if (wgMag != null && railgunType != null)
+            {
+                railgunGunField = AccessTools.Field(railgunType, "gun");
+                MethodInfo findAmmo = AccessTools.Method(wgMag, "FindAmmo", new[] { typeof(Pawn), railgunType });
+                if (findAmmo != null)
+                {
+                    harmony.Patch(findAmmo, postfix: new HarmonyMethod(typeof(Patch_Rimatomics), nameof(LoadMagazine_FindAmmo_Postfix)));
+                    patched++;
+                }
+            }
+
+            return patched;
+        }
+
+        private static void LoadFuelModule_FindAssembly_Postfix(Pawn pawn, object core, bool MOX, ref Thing __result)
+        {
+            if (__result != null || pawn == null || core == null || !UniversalStorageCore.CanPawnUseCore(pawn) || pawn.Map == null)
+            {
+                return;
+            }
+            if (!fuelFilterType.IsInstanceOfType(core))
+            {
+                return;
+            }
+
+            StorageSettings settings = reactorGetStoreSettingsMethod.Invoke(core, null) as StorageSettings;
+            if (settings == null)
+            {
+                return;
+            }
+            FloatRange lifeFilter = (FloatRange)fuelLifeFilterProp.GetValue(core, null);
+
+            ThingDef primaryDef = (MOX ? fuelRodsMoxField.GetValue(null) : fuelRodsField.GetValue(null)) as ThingDef;
+            ThingDef secondaryDef = (MOX ? fuelRodsField.GetValue(null) : fuelRodsMoxField.GetValue(null)) as ThingDef;
+
+            __result = FindFuelInCores(pawn, primaryDef, secondaryDef, delegate (Thing t)
+            {
+                if (!settings.AllowedToAccept(t)) return false;
+                if ((bool)fuelMoxProp.GetValue(t, null) != MOX) return false;
+                float level = (float)fuelLevelField.GetValue(t);
+                return lifeFilter.Includes(level);
+            });
+        }
+
+        private static void LoadPlutoniumProc_FindAssembly_Postfix(Pawn pawn, Thing proc, ref Thing __result)
+        {
+            if (__result != null || pawn == null || proc == null || !UniversalStorageCore.CanPawnUseCore(pawn) || pawn.Map == null)
+            {
+                return;
+            }
+            if (!fuelFilterType.IsInstanceOfType(proc))
+            {
+                return;
+            }
+
+            FloatRange lifeFilter = (FloatRange)fuelLifeFilterProp.GetValue(proc, null);
+            ThingDef moxDef = fuelRodsMoxField.GetValue(null) as ThingDef;
+            ThingDef stdDef = fuelRodsField.GetValue(null) as ThingDef;
+
+            __result = FindFuelInCores(pawn, moxDef, stdDef, delegate (Thing t)
+            {
+                if (!(bool)fuelReprocessableProp.GetValue(t, null)) return false;
+                float level = (float)fuelLevelField.GetValue(t);
+                return lifeFilter.Includes(level);
+            });
+        }
+
+        private static void LoadMagazine_FindAmmo_Postfix(Pawn pawn, object railgun, ref Thing __result)
+        {
+            if (__result != null || pawn == null || railgun == null || !UniversalStorageCore.CanPawnUseCore(pawn) || pawn.Map == null)
+            {
+                return;
+            }
+            Thing gun = (railgun is Building_TurretGun turret)
+                ? turret.gun
+                : (railgunGunField != null ? railgunGunField.GetValue(railgun) as Thing : null);
+            CompChangeableProjectile comp = gun != null ? gun.TryGetComp<CompChangeableProjectile>() : null;
+            ThingFilter filter = (comp != null && comp.allowedShellsSettings != null) ? comp.allowedShellsSettings.filter : null;
+            if (filter == null)
+            {
+                return;
+            }
+
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(pawn.Map, true, cores);
+            for (int c = 0; c < cores.Count; c++)
+            {
+                Building_StorageCore storageCore = cores[c];
+                if (!UniversalStorageCore.IsCoreAccessibleForPawn(storageCore, pawn))
+                {
+                    continue;
+                }
+                ReservationManager coreRes = storageCore.Map != null ? storageCore.Map.reservationManager : null;
+                foreach (ThingDef def in filter.AllowedThingDefs)
+                {
+                    if (def == null) continue;
+                    List<Thing> stacks = CoreInventoryIndex.GetStacksOfDef(storageCore, def);
+                    for (int i = 0; i < stacks.Count; i++)
+                    {
+                        Thing t = stacks[i];
+                        if (t == null || t.Destroyed || t.stackCount <= 0 || t.ParentHolder != storageCore) continue;
+                        if (UniversalStorageCore.IsCoreItemBusy(t) || UniversalStorageCore.IsCoreOrItemForbiddenForPawn(t, pawn)) continue;
+                        if (coreRes != null && coreRes.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
+                        if (filter.Allows(t))
+                        {
+                            __result = t;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static Thing FindFuelInCores(Pawn pawn, ThingDef firstDef, ThingDef secondDef, Predicate<Thing> extraMatch)
+        {
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(pawn.Map, true, cores);
+            for (int c = 0; c < cores.Count; c++)
+            {
+                Building_StorageCore storageCore = cores[c];
+                if (!UniversalStorageCore.IsCoreAccessibleForPawn(storageCore, pawn))
+                {
+                    continue;
+                }
+                ReservationManager coreRes = storageCore.Map != null ? storageCore.Map.reservationManager : null;
+                for (int d = 0; d < 2; d++)
+                {
+                    ThingDef def = (d == 0) ? firstDef : secondDef;
+                    if (def == null || (d == 1 && def == firstDef)) continue;
+                    List<Thing> stacks = CoreInventoryIndex.GetStacksOfDef(storageCore, def);
+                    for (int i = 0; i < stacks.Count; i++)
+                    {
+                        Thing t = stacks[i];
+                        if (t == null || t.Destroyed || t.stackCount <= 0 || t.ParentHolder != storageCore) continue;
+                        if (!nuclearFuelType.IsInstanceOfType(t)) continue;
+                        if (UniversalStorageCore.IsCoreItemBusy(t) || UniversalStorageCore.IsCoreOrItemForbiddenForPawn(t, pawn)) continue;
+                        if (coreRes != null && coreRes.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
+                        if (extraMatch(t))
+                        {
+                            return t;
+                        }
+                    }
+                }
+            }
+            return null;
         }
     }
 }
