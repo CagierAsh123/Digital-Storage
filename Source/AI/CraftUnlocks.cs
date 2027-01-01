@@ -65,7 +65,7 @@ namespace DigitalStorage.AI
         /// <c>MakeRecipeProducts</c> 只看 <c>recipeDef.products</c>，不关心 UFT，所以跳过第一段是安全的）。
         /// </para>
         /// </summary>
-        private static bool IsAutomationCandidate(RecipeDef r)
+        internal static bool IsAutomationCandidate(RecipeDef r)
         {
             if (r == null) return false;
             // ⚠️ 这里**故意不再**挡 r.UsesUnfinishedThing（旧版是 `if (r.UsesUnfinishedThing) return false;`）。
@@ -101,32 +101,133 @@ namespace DigitalStorage.AI
             if (lockedOut != null) lockedOut.Clear();
             if (benchDefs == null || benchDefs.Count == 0) return;
 
+            EnsureRecipeUsersIndexFresh();
             HashSet<RecipeDef> seen = tmpSeen;
             seen.Clear();
             foreach (ThingDef def in benchDefs)
             {
-                List<RecipeDef> rs = For(def);
-                for (int i = 0; i < rs.Count; i++)
+                if (def == null) continue;
+                List<RecipeDef> rs = def.AllRecipes;
+                if (rs != null)
                 {
-                    RecipeDef r = rs[i];
-                    if (r == null || seen.Contains(r)) continue;
-                    seen.Add(r);
-                    if (!r.AvailableNow)                // 研究 / meme / ideo 门槛
+                    for (int i = 0; i < rs.Count; i++)
                     {
-                        // 只收"纯研究门槛"的（好解释）；meme/意识形态之类继续隐藏
-                        if (lockedOut != null && ResearchLock(r) != null) lockedOut.Add(r);
-                        continue;
+                        RecipeDef r = rs[i];
+                        if (r == null || !IsAutomationCandidate(r) || !seen.Add(r)) continue;
+                        if (!r.AvailableNow)                // 研究 / meme / ideo 门槛
+                        {
+                            // 只收"纯研究门槛"的（好解释）；meme/意识形态之类继续隐藏
+                            if (lockedOut != null && ResearchLock(r) != null) lockedOut.Add(r);
+                            continue;
+                        }
+                        outList.Add(r);
                     }
-                    outList.Add(r);
+                }
+
+                // 通用兼容：O(1) 查预建 recipeUsers 索引并入挂在该工作台上的自定义/Mod 配方，避免全库遍历。
+                List<RecipeDef> extra;
+                if (recipesByUser.TryGetValue(def, out extra))
+                {
+                    for (int i = 0; i < extra.Count; i++)
+                    {
+                        RecipeDef r = extra[i];
+                        if (r == null || !seen.Add(r)) continue;
+                        if (!r.AvailableNow)
+                        {
+                            if (lockedOut != null && ResearchLock(r) != null) lockedOut.Add(r);
+                            continue;
+                        }
+                        outList.Add(r);
+                    }
                 }
             }
             seen.Clear();
-            outList.Sort((a, b) => string.Compare(a.LabelCap, b.LabelCap, System.StringComparison.Ordinal));
+            outList.Sort(cachedLabelComparison);
             if (lockedOut != null)
             {
-                lockedOut.Sort((a, b) => string.Compare(a.LabelCap, b.LabelCap, System.StringComparison.Ordinal));
+                lockedOut.Sort(cachedLabelComparison);
             }
         }
+
+        /// <summary>研究进度变更时递增版本号，驱动制作代理配方菜单缓存按需失效。</summary>
+        internal static void BumpResearchVersion()
+        {
+            researchVersion++;
+        }
+
+        internal static int ResearchVersion
+        {
+            get { return researchVersion; }
+        }
+
+        /// <summary>轻量指纹：检测运行时动态注入配方（如 Mines 2.0 清空 ThingDef.allRecipesCached）。</summary>
+        internal static int AllRecipesFingerprint(HashSet<ThingDef> benchDefs)
+        {
+            int sum = 0;
+            if (benchDefs == null) return sum;
+            foreach (ThingDef def in benchDefs)
+            {
+                List<RecipeDef> rs = (def != null) ? def.AllRecipes : null;
+                if (rs != null) sum += rs.Count;
+            }
+            return sum;
+        }
+
+        private static void EnsureRecipeUsersIndexFresh()
+        {
+            List<RecipeDef> allDefs = DefDatabase<RecipeDef>.AllDefsListForReading;
+            int count = (allDefs != null) ? allDefs.Count : 0;
+            if (indexedRecipeDbCount == count) return;
+
+            recipesByUser.Clear();
+            indexedRecipeDbCount = count;
+            if (allDefs == null) return;
+
+            for (int i = 0; i < count; i++)
+            {
+                RecipeDef r = allDefs[i];
+                if (r == null || r.ProducedThingDef == null || !IsAutomationCandidate(r)) continue;
+                List<ThingDef> users = r.recipeUsers;
+                if (users == null || users.Count == 0) continue;
+                for (int j = 0; j < users.Count; j++)
+                {
+                    ThingDef u = users[j];
+                    if (u == null) continue;
+                    List<RecipeDef> list;
+                    if (!recipesByUser.TryGetValue(u, out list))
+                    {
+                        list = new List<RecipeDef>();
+                        recipesByUser[u] = list;
+                    }
+                    list.Add(r);
+                }
+            }
+        }
+
+        private static string GetSortKey(RecipeDef r)
+        {
+            if (r == null) return string.Empty;
+            string key;
+            if (!sortKeyCache.TryGetValue(r, out key))
+            {
+                key = r.LabelCap.ToString();
+                if (key == null) key = r.defName ?? string.Empty;
+                sortKeyCache[r] = key;
+            }
+            return key;
+        }
+
+        private static readonly Dictionary<ThingDef, List<RecipeDef>> recipesByUser =
+            new Dictionary<ThingDef, List<RecipeDef>>();
+        private static readonly Dictionary<RecipeDef, string> sortKeyCache =
+            new Dictionary<RecipeDef, string>();
+        private static readonly System.Comparison<RecipeDef> cachedLabelComparison =
+            delegate(RecipeDef a, RecipeDef b)
+            {
+                return string.Compare(GetSortKey(a), GetSortKey(b), System.StringComparison.Ordinal);
+            };
+        private static int indexedRecipeDbCount = -1;
+        private static int researchVersion;
 
         /// <summary>这条配方被哪项研究挡着（不差研究 ⇒ null）。</summary>
         public static ResearchProjectDef ResearchLock(RecipeDef r)

@@ -235,6 +235,19 @@
     <Compile Include="Services\MapComponent_CraftRange.cs" />
     <Compile Include="Services\MapComponent_HopperSupply.cs" />
 
+    <!-- 核心倒排索引、通用存储底座、PV 并发调度、通知限流、多态建造扩展与软依赖兼容 -->
+    <Compile Include="Core\CoreInventoryIndex.cs" />
+    <Compile Include="Core\UniversalStorageCore.cs" />
+    <Compile Include="AI\CraftPVScheduler.cs" />
+    <Compile Include="AI\CraftNotificationManager.cs" />
+    <Compile Include="AI\DigitalUniversalConstructTasks.cs" />
+    <Compile Include="AI\DigitalWorkerSchedulingKernel.cs" />
+    <Compile Include="Compatibility\SoftCompatAdapters.cs" />
+    <Compile Include="HarmonyPatches\Patch_UniversalStorageEngine.cs" />
+    <Compile Include="HarmonyPatches\Patch_CraftBenchEvents.cs" />
+    <Compile Include="HarmonyPatches\Patch_DigitalWorkerWakeup.cs" />
+    <Compile Include="HarmonyPatches\Patch_ResearchMultiplier.cs" />
+
     <Compile Include="Properties\AssemblyInfo.cs" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />

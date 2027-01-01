@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using DigitalStorage.Core;
 using DigitalStorage.Effects;
 using UnityEngine;
@@ -70,23 +71,72 @@ namespace DigitalStorage.Components
         /// </summary>
         private static int scanOffset;
 
+        private sealed class MapScanCursor
+        {
+            public int Offset;
+        }
+
+        private sealed class PawnJobTargetSnapshot
+        {
+            public int LastTick = -1;
+            public readonly HashSet<Thing> Targets = new HashSet<Thing>();
+        }
+
+        private static readonly ConditionalWeakTable<Map, MapScanCursor> mapScanCursors =
+            new ConditionalWeakTable<Map, MapScanCursor>();
+
+        private static readonly ConditionalWeakTable<Map, PawnJobTargetSnapshot> pawnJobSnapshots =
+            new ConditionalWeakTable<Map, PawnJobTargetSnapshot>();
+
+        private const byte RoomPrisonFlagHasPrisoner = 1;
+        private const byte RoomPrisonFlagHasHemogenic = 2;
+
+        private static int roomPrisonerCacheTick = -1;
+        private static readonly Dictionary<Room, byte> roomHasPrisonerCache = new Dictionary<Room, byte>(32);
+
         private static int lastSweepTick = -1;
 
-        /// <summary>
-        /// 换档 / 新开档时清掉所有跨档静态表（<b>B7 / 审计 2026-10-17</b>）。
-        ///
-        /// 这两张表都以 <c>thingIDNumber</c> 为键，而 <c>thingIDNumber</c> 是**每个存档各自从 1 开始**的
-        /// 计数器 ⇒ 不清的话，上一档里"刚被取出、300 tick 内别吸回"的编号，会命中新档里
-        /// <b>完全无关的另一件东西</b>，表现是"刚进档某些东西莫名其妙不被自动收纳"。
-        /// 顺带也清轮转游标与清扫 tick，避免大编号残留导致扫描顺序异常。
-        /// </summary>
         internal static void ClearSessionCaches()
         {
             withdrawnUntil.Clear();
             withdrawnSeen.Clear();
             rimFirstSeen.Clear();
+            roomHasPrisonerCache.Clear();
+            roomPrisonerCacheTick = -1;
             scanOffset = 0;
             lastSweepTick = -1;
+        }
+
+        internal static bool IsCoreAutoIngestAllowed(Building_StorageCore targetCore, bool requireResearchedIfOff)
+        {
+            if (targetCore == null || targetCore.Destroyed || !targetCore.Spawned || !targetCore.Powered || !targetCore.HaulDestinationEnabled)
+            {
+                return false;
+            }
+            CompAutoIngest comp = targetCore.GetComp<CompAutoIngest>();
+            if (comp == null)
+            {
+                return true;
+            }
+            if (requireResearchedIfOff)
+            {
+                return !comp.IsResearched || comp.Enabled;
+            }
+            return comp.Enabled;
+        }
+
+        private static bool MapHasSlotGroupAtOrAbove(Map map, StoragePriority minPriority)
+        {
+            List<SlotGroup> groups = map != null && map.haulDestinationManager != null
+                ? map.haulDestinationManager.AllGroupsListInPriorityOrder
+                : null;
+            if (groups == null || groups.Count == 0)
+            {
+                return false;
+            }
+            // AllGroupsListInPriorityOrder 按优先级降序排列
+            SlotGroup top = groups[0];
+            return top != null && top.Settings != null && top.Settings.Priority >= minPriority;
         }
 
         public static void MarkWithdrawn(Thing t)
@@ -323,37 +373,66 @@ namespace DigitalStorage.Components
         /// </summary>
         private void CollectCandidates(Map map, int bufSize, ref int bufCount)
         {
+            if (map == null || map.listerHaulables == null || bufSize <= 0) return;
+
             ICollection<Thing> haulables = map.listerHaulables.ThingsPotentiallyNeedingHauling();
+            if (haulables == null || haulables.Count <= 0) return;
+
+            IList<Thing> list = haulables as IList<Thing>;
+            if (list != null)
+            {
+                int count = list.Count;
+                MapScanCursor cursor = mapScanCursors.GetOrCreateValue(map);
+                int start = ((cursor.Offset % count) + count) % count;
+
+                int maxExpensiveChecks = Math.Max(32, bufSize * 8);
+                int maxTotalSteps = Math.Min(count, Math.Max(maxExpensiveChecks * 4, 1024));
+                int expensiveChecks = 0;
+                int steps = 0;
+
+                while (steps < maxTotalSteps && bufCount < bufSize && expensiveChecks < maxExpensiveChecks)
+                {
+                    int idx = (start + steps) % count;
+                    steps++;
+
+                    Thing t = list[idx];
+                    if (t == null || t.Destroyed || !t.Spawned || t.IsForbidden(Faction.OfPlayer))
+                    {
+                        continue;
+                    }
+
+                    expensiveChecks++;
+                    TryAddCandidate(t, map, ref bufCount);
+                }
+
+                cursor.Offset = (start + steps) % count;
+                scanOffset = cursor.Offset;
+                return;
+            }
+
             int total = haulables.Count;
-            if (total <= 0) return;
+            int fallbackStart = scanOffset % total;
+            if (fallbackStart < 0) fallbackStart = 0;
+            scanOffset = (fallbackStart + bufSize) % total;
 
-            int start = scanOffset % total;
-            if (start < 0) start = 0;
-            scanOffset = (start + bufSize) % total;
-
-            // 单轮扫描上限：待搬表很大且长时间无可吸件时（例如地上全是"已在更优储存"的东西），
-            // 原先会把整张表扫一遍，每件都付出一次原版储存搜索的代价。
-            // 上限只限制**这一轮**的工作量；轮转起点仍在推进 ⇒ 表尾不会被饿死（2026-10-02 那条教训）。
             int maxScanned = Math.Max(32, bufSize * 8);
             int scanned = 0;
 
-            // 第一遍：从轮转起点扫到表尾
             int index = 0;
             foreach (Thing t in haulables)
             {
-                if (index++ < start) continue;
+                if (index++ < fallbackStart) continue;
                 if (bufCount >= bufSize) return;
                 if (scanned >= maxScanned) return;
                 scanned++;
                 TryAddCandidate(t, map, ref bufCount);
             }
 
-            // 第二遍：绕回表头把缓冲补满（否则"起点靠后 + 可吸件数少"的这一轮会少吸）
             if (bufCount >= bufSize) return;
             index = 0;
             foreach (Thing t in haulables)
             {
-                if (index++ >= start) break;
+                if (index++ >= fallbackStart) break;
                 if (bufCount >= bufSize) return;
                 if (scanned >= maxScanned) return;
                 scanned++;
@@ -494,16 +573,9 @@ namespace DigitalStorage.Components
             //   原版搬运/选目的地全都尊重 forbidden，这里跟着尊重：
             //   禁止 = 玩家的明确意愿，比"算中即入"优先。
             if (t.IsForbidden(Faction.OfPlayer)) return Reject.Forbidden;
-            // ★ 2026-10：作业已经指着它 —— 抢走 = 让那个作业找不到东西（见方法注释）。
-            //   **默认不生效**（见设置 autoIngestYieldToJobs）：本 mod 的取向是"算中即入"，
-            //   让位只是留给"万一起了取料死循环"时的一键对照。
-            //   **例外**：装了 Pick Up And Haul 时无条件生效 —— 它一趟要捡七八堆，
-            //   尾部的堆在 TryMakePreToilReservations 里常常没订上，被瞬移走就白跑一趟
-            //   （依据见 Compatibility.PickUpAndHaulCompat 的三条研究结论）。
-            //   生效时刻意排在预订检查**之前**：绝大多数 job 目标同时也被预订着，
-            //   但"作业在手、预订还没写"与"落地的料根本没人预订"这两种情况只有这条能拦。
-            if (Compatibility.PickUpAndHaulCompat.YieldToJobTargets
-                && IsTargetOfAnyPawnJob(t, map)) return Reject.JobTarget;
+            // 无条件让位于数字工人已认领目标及任意殖民者当前/排队中的作业目标（经 O(1) 每 tick 缓存）
+            if (DigitalWorkerClaims.OwnerOf(map, t) != null || IsTargetOfAnyPawnJob(t, map))
+                return Reject.JobTarget;
             // 【曾经在这里加过一条 Reject.OnConstructionSite（工地 3×3 不收），已删除】
             // 当时我以为"送料到工地会落地、落地就会被吸走"。**这个前提是错的**：
             //   Frame : Building, IThingHolder（Frame.cs:11）带 resourceContainer，
@@ -572,46 +644,65 @@ namespace DigitalStorage.Components
         /// <para><b>成本</b>：候选每轮 ≤ <c>rate*3</c>（研究满级 30）件，每件遍历本图已 spawn 的
         /// pawn 及其 job —— 全是引用比较、零分配。相比"吸错东西让小人反复取料"，这点开销可以忽略。</para>
         /// </summary>
+        /// <summary>
+        /// 按 (Map, Tick) 缓存所有已 spawn 小人的当前/排队作业目标，把查询从 O(N*P) 降至 O(P + N)。
+        /// </summary>
         private static bool IsTargetOfAnyPawnJob(Thing t, Map map)
         {
-            IReadOnlyList<Pawn> pawns = map.mapPawns.AllPawnsSpawned;
-            for (int i = 0; i < pawns.Count; i++)
+            if (t == null || map == null) return false;
+
+            PawnJobTargetSnapshot snap = pawnJobSnapshots.GetOrCreateValue(map);
+            int now = Find.TickManager.TicksGame;
+            if (snap.LastTick != now)
             {
-                Pawn p = pawns[i];
-                if (p == null || p.jobs == null) continue;
-
-                if (JobTargets(t, p.jobs.curJob)) return true;
-
-                JobQueue queue = p.jobs.jobQueue;
-                if (queue == null) continue;
-                for (int j = 0; j < queue.Count; j++)
+                snap.LastTick = now;
+                snap.Targets.Clear();
+                IReadOnlyList<Pawn> pawns = map.mapPawns != null ? map.mapPawns.AllPawnsSpawned : null;
+                if (pawns != null)
                 {
-                    if (JobTargets(t, queue[j].job)) return true;
+                    for (int i = 0; i < pawns.Count; i++)
+                    {
+                        Pawn p = pawns[i];
+                        Pawn_JobTracker jobs = p != null ? p.jobs : null;
+                        if (jobs == null) continue;
+
+                        AddJobTargets(snap.Targets, jobs.curJob);
+                        JobQueue queue = jobs.jobQueue;
+                        if (queue != null)
+                        {
+                            for (int j = 0; j < queue.Count; j++)
+                            {
+                                AddJobTargets(snap.Targets, queue[j].job);
+                            }
+                        }
+                    }
                 }
             }
-            return false;
+            return snap.Targets.Contains(t);
         }
 
-        private static bool JobTargets(Thing t, Job job)
+        private static void AddJobTargets(HashSet<Thing> set, Job job)
         {
-            if (job == null) return false;
-            if (ReferenceEquals(job.targetA.Thing, t)) return true;
-            if (ReferenceEquals(job.targetB.Thing, t)) return true;
-            if (ReferenceEquals(job.targetC.Thing, t)) return true;
-
-            // 只有 A / B 有队列（原版 Job 没有 targetQueueC）
-            return TargetQueueContains(job.targetQueueA, t)
-                || TargetQueueContains(job.targetQueueB, t);
-        }
-
-        private static bool TargetQueueContains(List<LocalTargetInfo> queue, Thing t)
-        {
-            if (queue == null) return false;
-            for (int i = 0; i < queue.Count; i++)
+            if (job == null) return;
+            if (job.targetA.HasThing) set.Add(job.targetA.Thing);
+            if (job.targetB.HasThing) set.Add(job.targetB.Thing);
+            if (job.targetC.HasThing) set.Add(job.targetC.Thing);
+            List<LocalTargetInfo> qa = job.targetQueueA;
+            if (qa != null)
             {
-                if (ReferenceEquals(queue[i].Thing, t)) return true;
+                for (int i = 0; i < qa.Count; i++)
+                {
+                    if (qa[i].HasThing) set.Add(qa[i].Thing);
+                }
             }
-            return false;
+            List<LocalTargetInfo> qb = job.targetQueueB;
+            if (qb != null)
+            {
+                for (int i = 0; i < qb.Count; i++)
+                {
+                    if (qb[i].HasThing) set.Add(qb[i].Thing);
+                }
+            }
         }
 
         /// <summary>
@@ -680,38 +771,70 @@ namespace DigitalStorage.Components
         }
 
         /// <summary>
-        /// 这件东西是不是在**关押区**里。给囚犯送饭是"把饭丢在地上"：
-        /// <c>WorkGiver_Warden_DeliverFood:49</c> 建 <c>DeliverFood</c> 作业，落点
-        /// <c>job.targetC = RCellFinder.SpotToChewStandingNear(囚犯, 食物)</c>
-        /// （<c>SpotToStandDuringJob</c> 只在囚犯**自己的 region** 内 4 格找），
-        /// 而 <c>JobDriver_FoodDeliver:91</c> 直接 <c>TryDropCarriedThing</c> —— <b>不设禁止</b>。
-        /// ⇒ 那坨饭会进原版待搬表、被核心当场吸走，囚犯永远吃不到，监狱喂食整体失效。
+        /// 这件东西是不是**关押区内给囚犯留着的补给品**。给囚犯送饭（<c>JobDriver_FoodDeliver</c>）
+        /// 与给血族囚犯送血原包（<c>WorkGiver_Warden_DeliverHemogen</c>）都是直接把物品丢在地上且不设禁止。
         ///
-        /// <para>判据全部用**原版自己的概念**：房间是牢房（<c>Room.IsPrisonCell</c>，
-        /// 由房内"关囚犯的床"推出），或房间里有囚犯（覆盖"有围墙但没屋顶、原版不认作
-        /// prison cell"的牢房）。两种情况都不收。</para>
-        ///
-        /// <para>代价：真在牢房里的殖民地物资（误丢进去的钢材之类）也不会被吸走 ——
-        /// 那是囚犯的私人空间，本来就不该被自动清空。</para>
+        /// <para>精准豁免策略：
+        /// <list type="bullet">
+        /// <item>普通食物（<c>IsNutritionGivingIngestible</c> 且非血原包）：所在室内房间是牢房或有囚犯时豁免；</item>
+        /// <item>血原包（<c>HemogenPack</c>）：仅当该房间内存在血族囚犯（带 <c>Gene_Hemogen</c>）时豁免；
+        ///   非血族囚室抽血产出的血原包照常允许自动收纳；</item>
+        /// <item>其余非食物物品（器官、衣物、材料等）：不拦截，直接放行自动收纳。</item>
+        /// </list></para>
         /// </summary>
         private static bool IsInPrisonArea(Thing t, Map map)
         {
-            Room room = t.PositionHeld.GetRoom(map);
-            if (room == null) return false; // 露天/过道：没有房间，无从判断
-            if (room.IsPrisonCell) return true;
+            if (t == null || t.def == null || map == null) return false;
 
-            // 原版同款写法（WorkGiver_Warden_DeliverFood.FoodAvailableInRoomTo:81-89）
+            bool isHemogen = ModsConfig.BiotechActive && ThingDefOf.HemogenPack != null && t.def == ThingDefOf.HemogenPack;
+            bool isPrisonerFood = !isHemogen && t.def.IsNutritionGivingIngestible;
+            if (!isHemogen && !isPrisonerFood) return false;
+
+            Room room = t.PositionHeld.GetRoom(map);
+            if (room == null || room.TouchesMapEdge || room.PsychologicallyOutdoors) return false;
+            if (isPrisonerFood && room.IsPrisonCell) return true;
+
+            int now = Find.TickManager.TicksGame;
+            if (roomPrisonerCacheTick != now)
+            {
+                roomPrisonerCacheTick = now;
+                roomHasPrisonerCache.Clear();
+            }
+            byte state;
+            if (!roomHasPrisonerCache.TryGetValue(room, out state))
+            {
+                state = ScanRoomPrisonerState(room);
+                roomHasPrisonerCache[room] = state;
+            }
+            return isHemogen
+                ? (state & RoomPrisonFlagHasHemogenic) != 0
+                : (state & RoomPrisonFlagHasPrisoner) != 0;
+        }
+
+        private static byte ScanRoomPrisonerState(Room room)
+        {
+            byte state = 0;
+            byte fullMask = ModsConfig.BiotechActive
+                ? (byte)(RoomPrisonFlagHasPrisoner | RoomPrisonFlagHasHemogenic)
+                : RoomPrisonFlagHasPrisoner;
+
             List<Region> regions = room.Regions;
-            for (int i = 0; i < regions.Count; i++)
+            for (int i = 0; i < regions.Count && state != fullMask; i++)
             {
                 List<Thing> pawns = regions[i].ListerThings.ThingsInGroup(ThingRequestGroup.Pawn);
                 for (int j = 0; j < pawns.Count; j++)
                 {
                     Pawn p = pawns[j] as Pawn;
-                    if (p != null && p.IsPrisoner) return true;
+                    if (p == null || !p.IsPrisoner) continue;
+                    state |= RoomPrisonFlagHasPrisoner;
+                    if (ModsConfig.BiotechActive && p.genes != null && p.genes.GetFirstGeneOfType<Gene_Hemogen>() != null)
+                    {
+                        state |= RoomPrisonFlagHasHemogenic;
+                    }
+                    if (state == fullMask) break;
                 }
             }
-            return false;
+            return state;
         }
 
         private static bool CanCollect(Thing t, Map map)
@@ -752,33 +875,100 @@ namespace DigitalStorage.Components
         {
             if (map == null || t == null || t.Destroyed) return null;
 
-            StoragePriority currentPriority = StoreUtility.CurrentStoragePriorityOf(t);
+            StoragePriority currentPriority = StoreUtility.CurrentStoragePriorityOf(t, false);
             if (!StoreUtility.TryFindBestBetterNonSlotGroupStorageFor(t, null, map, currentPriority,
                     Faction.OfPlayer, out IHaulDestination dest, acceptSamePriority: false,
                     requiresDestReservation: false))
             {
-                return null; // 原版认为没有更好的容器可放（含：它已经在最优储存里）
+                return null;
             }
 
             Building_StorageCore core = dest as Building_StorageCore;
-            if (core == null || core.Destroyed) return null;
+            if (core == null || core.Destroyed || !core.Powered) return null;
 
-            try
+            // 快路径：选中的最优核心自身开启了自动收纳，且仅当地图存在同级或更高优先级 SlotGroup 时才查格子储存
+            if (IsCoreAutoIngestAllowed(core, requireResearchedIfOff: false))
             {
-                if (StoreUtility.TryFindBestBetterStoreCellFor(t, null, map, currentPriority,
-                        Faction.OfPlayer, out IntVec3 cell, needAccurateResult: false))
+                StorageSettings coreSettings = core.GetStoreSettings();
+                StoragePriority corePrio = coreSettings != null ? coreSettings.Priority : StoragePriority.Unstored;
+                if (MapHasSlotGroupAtOrAbove(map, corePrio))
                 {
-                    StoragePriority cellPriority = cell.GetSlotGroup(map).Settings.Priority;
-                    if ((int)cellPriority >= (int)core.GetStoreSettings().Priority) return null;
+                    try
+                    {
+                        if (StoreUtility.TryFindBestBetterStoreCellFor(t, null, map, currentPriority,
+                                Faction.OfPlayer, out IntVec3 cell, needAccurateResult: false))
+                        {
+                            SlotGroup sg = StoreUtility.GetSlotGroup(cell, map);
+                            if (sg != null && sg.Settings != null && sg.Settings.Priority >= corePrio) return null;
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // 空 carrier 下这条腿可能不可用，忽略
+                    }
+                }
+                return core;
+            }
+
+            // 最高优先级核心关闭了自身自动收纳开关 ⇒ 退而寻找次优且开启了自动收纳的核心
+            StoragePriority bestCellPrio = StoragePriority.Unstored;
+            if (MapHasSlotGroupAtOrAbove(map, (StoragePriority)((int)currentPriority + 1)))
+            {
+                try
+                {
+                    if (StoreUtility.TryFindBestBetterStoreCellFor(t, null, map, currentPriority,
+                            Faction.OfPlayer, out IntVec3 cell, needAccurateResult: false))
+                    {
+                        SlotGroup sg = StoreUtility.GetSlotGroup(cell, map);
+                        if (sg != null && sg.Settings != null)
+                        {
+                            bestCellPrio = sg.Settings.Priority;
+                        }
+                    }
+                }
+                catch (Exception)
+                {
                 }
             }
-            catch (Exception)
+
+            Building_StorageCore bestCore = null;
+            StoragePriority bestPrio = StoragePriority.Unstored;
+            int bestDistSq = int.MaxValue;
+            IntVec3 tPos = t.PositionHeld;
+
+            List<IHaulDestination> dests = map.haulDestinationManager != null
+                ? map.haulDestinationManager.AllHaulDestinationsListInPriorityOrder
+                : null;
+            if (dests != null)
             {
-                // 空 carrier 下这条腿可能不可用（它本是为有搬运工的场景写的）。忽略。
+                for (int i = 0; i < dests.Count; i++)
+                {
+                    Building_StorageCore candidate = dests[i] as Building_StorageCore;
+                    if (candidate == null) continue;
+                    if (!IsCoreAutoIngestAllowed(candidate, requireResearchedIfOff: false)) continue;
+
+                    StorageSettings settings = candidate.GetStoreSettings();
+                    if (settings == null) continue;
+
+                    StoragePriority prio = settings.Priority;
+                    if (prio <= currentPriority || prio <= bestCellPrio) continue;
+                    if (bestCore != null && prio < bestPrio) break;
+                    if (!candidate.Accepts(t)) continue;
+
+                    ThingOwner held = candidate.GetDirectlyHeldThings();
+                    if (held == null || held.GetCountCanAccept(t, true) <= 0) continue;
+
+                    int distSq = (candidate.Position - tPos).LengthHorizontalSquared;
+                    if (bestCore == null || prio > bestPrio || distSq < bestDistSq)
+                    {
+                        bestCore = candidate;
+                        bestPrio = prio;
+                        bestDistSq = distSq;
+                    }
+                }
             }
 
-            if (!core.Powered) return null; // 断电的核心原版也不会搬进去
-            return core;
+            return bestCore;
         }
 
         public override void PostExposeData()

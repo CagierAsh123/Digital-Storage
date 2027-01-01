@@ -39,76 +39,58 @@ namespace DigitalStorage.Core
     /// </summary>
     internal static class ContainerAutoLoader
     {
-        /// <summary>装载条目的快照。搬运过程中 <c>leftToLoad</c> 会被 <c>Notify_ThingAdded</c> 改写。</summary>
-        private static readonly List<TransferableOneWay> tmpEntries = new List<TransferableOneWay>();
-
-        /// <summary>单个条目 <c>things</c> 的快照。见 <see cref="TransferFromCores"/> 里的说明。</summary>
-        private static readonly List<Thing> tmpThings = new List<Thing>();
-
-        /// <summary>在途量。<b>故意与 <see cref="HaulSourceContents"/> 的静态缓冲分开</b>（本 mod 踩过缓冲互相覆盖的坑）。</summary>
-        private static readonly Dictionary<TransferableOneWay, int> tmpAlreadyLoading = new Dictionary<TransferableOneWay, int>();
-
         // ===================================================================
-        // 入口
+        // 入口（全程使用局部变量，防止任务信号重入覆盖静态缓冲）
         // ===================================================================
 
         public static void FillTransporters(List<CompTransporter> transporters, Map map)
         {
             if (transporters == null || map == null) return;
 
-            for (int i = 0; i < transporters.Count; i++)
+            List<CompTransporter> snapshot = new List<CompTransporter>(transporters);
+            for (int i = 0; i < snapshot.Count; i++)
             {
-                CompTransporter t = transporters[i];
+                CompTransporter t = snapshot[i];
                 if (t == null || t.parent == null || !t.parent.Spawned) continue;
                 if (t.innerContainer == null) continue;
 
                 // 没人在等装载 ⇒ 什么都不做（绝大多数 tick 走这条）
                 if (t.leftToLoad == null || t.leftToLoad.Count == 0) continue;
 
-                tmpEntries.Clear();
-                tmpEntries.AddRange(t.leftToLoad);
-                CollectAlreadyLoading(t.parent, JobDefOf.HaulToTransporter, t.leftToLoad, map);
-                TransferFromCores(t.innerContainer, map);
+                List<TransferableOneWay> entries = new List<TransferableOneWay>(t.leftToLoad);
+                Dictionary<TransferableOneWay, int> alreadyLoading = CollectAlreadyLoading(
+                    t.parent, JobDefOf.HaulToTransporter, t.leftToLoad, map);
+                TransferFromCores(t.innerContainer, map, entries, alreadyLoading);
             }
         }
 
         public static void FillPortal(MapPortal portal)
         {
-            if (portal == null || !portal.Spawned) return;
+            if (portal == null || !portal.Spawned || portal.Map == null) return;
             if (portal.leftToLoad == null || portal.leftToLoad.Count == 0) return;
+
+            // 不可进入或未生成口袋图的传送门禁止提前直塞
+            if (!portal.PocketMapExists || !portal.IsEnterable(out _)) return;
+            if (!portal.GetDestinationLocation().IsValid) return;
 
             ThingOwner dest = portal.GetDirectlyHeldThings();
             if (dest == null) return;
 
-            tmpEntries.Clear();
-            tmpEntries.AddRange(portal.leftToLoad);
-            CollectAlreadyLoading(portal, JobDefOf.HaulToPortal, portal.leftToLoad, portal.Map);
-            TransferFromCores(dest, portal.Map);
+            List<TransferableOneWay> entries = new List<TransferableOneWay>(portal.leftToLoad);
+            Dictionary<TransferableOneWay, int> alreadyLoading = CollectAlreadyLoading(
+                portal, JobDefOf.HaulToPortal, portal.leftToLoad, portal.Map);
+            TransferFromCores(dest, portal.Map, entries, alreadyLoading);
         }
 
         // ===================================================================
         // 在途量：照抄原版的 tmpAlreadyLoading 算法
         // ===================================================================
 
-        /// <summary>
-        /// 数出"已经在搬、还没送到"的量。
-        ///
-        /// <para>算法逐字对齐原版 <c>LoadTransportersJobUtility.FindThingToLoad:44-70</c>
-        /// （<c>EnterPortalUtility.FindThingToLoad</c> 同构）：凡是当前 job 是 <c>HaulTo*</c>
-        /// 且目标容器是这一个的 pawn，把它的 <c>initialCount</c> 记到对应 <c>TransferableOneWay</c> 上。</para>
-        ///
-        /// <para><b>为什么必须扣</b>：<c>CountToTransfer</c> **不含在途量**（原版也只在派 job 时扣）。
-        /// 不扣就会"pawn 手上 20 + 我塞 50 = 70"，超出玩家在对话框里要的数量，
-        /// 而那 50 是照着 <c>CheckForErrors</c> 的质量上限验过的 ⇒ 可能超载。</para>
-        ///
-        /// <para><b>为什么用 <c>initialCount</c> 而不是 <c>CarriedThing.stackCount</c></b>：
-        /// pawn 可能还在路上、手上什么都没有，但 job 已经盯上了核心里的某一堆 ——
-        /// 那份也算"已有归属"，抢走只会让它白跑一趟。</para>
-        /// </summary>
-        private static void CollectAlreadyLoading(Thing container, JobDef jobDef, List<TransferableOneWay> leftToLoad, Map map)
+        private static Dictionary<TransferableOneWay, int> CollectAlreadyLoading(
+            Thing container, JobDef jobDef, List<TransferableOneWay> leftToLoad, Map map)
         {
-            tmpAlreadyLoading.Clear();
-            if (container == null || jobDef == null || leftToLoad == null || map == null) return;
+            Dictionary<TransferableOneWay, int> result = new Dictionary<TransferableOneWay, int>();
+            if (container == null || jobDef == null || leftToLoad == null || map == null) return result;
 
             IReadOnlyList<Pawn> pawns = map.mapPawns.AllPawnsSpawned;
             for (int i = 0; i < pawns.Count; i++)
@@ -132,53 +114,71 @@ namespace DigitalStorage.Core
                 if (entry == null) continue;
 
                 int cur;
-                tmpAlreadyLoading.TryGetValue(entry, out cur);
-                tmpAlreadyLoading[entry] = cur + already;
+                result.TryGetValue(entry, out cur);
+                result[entry] = cur + already;
             }
+            return result;
         }
 
         // ===================================================================
         // 搬运本体
         // ===================================================================
 
-        private static void TransferFromCores(ThingOwner dest, Map map)
+        private static void TransferFromCores(
+            ThingOwner dest,
+            Map map,
+            List<TransferableOneWay> entries,
+            Dictionary<TransferableOneWay, int> alreadyLoading)
         {
-            if (dest == null || map == null) return;
+            if (dest == null || map == null || entries == null) return;
 
-            for (int e = 0; e < tmpEntries.Count; e++)
+            for (int e = 0; e < entries.Count; e++)
             {
-                TransferableOneWay entry = tmpEntries[e];
+                TransferableOneWay entry = entries[e];
                 if (entry == null) continue;
 
                 int want = entry.CountToTransfer;
                 if (want <= 0) continue;
 
-                int alreadyLoading;
-                if (tmpAlreadyLoading.TryGetValue(entry, out alreadyLoading)) want -= alreadyLoading;
+                int inFlight;
+                if (alreadyLoading.TryGetValue(entry, out inFlight)) want -= inFlight;
                 if (want <= 0) continue;
 
                 // 【必须快照】MapPortal.SubtractFromToLoadList:214 会把搬走的那个 Thing
                 // 从 things 里 Remove（CompTransporter 那一版不移）—— 直接遍历原列表会漏项。
-                tmpThings.Clear();
-                tmpThings.AddRange(entry.things);
+                List<Thing> things = new List<Thing>(entry.things);
 
-                for (int k = 0; k < tmpThings.Count && want > 0; k++)
+                for (int k = 0; k < things.Count && want > 0; k++)
                 {
-                    Thing t = tmpThings[k];
+                    Thing t = things[k];
                     if (t == null || t.Destroyed) continue;
 
-                    // 只搬住在本 mod 核心里的。地面上的 / pawn 手上的留给原版。
+                    // 只搬住在己方可用且启用了出库的核心里的物品。地面上的 / pawn 手上的留给原版。
                     Building_StorageCore core = t.ParentHolder as Building_StorageCore;
-                    if (core == null || !core.IsUsableNow) continue;
+                    if (core == null
+                        || !UniversalStorageCore.IsCoreOwnedByPlayer(core)
+                        || !core.IsUsableNow
+                        || !core.HaulSourceEnabled)
+                    {
+                        continue;
+                    }
 
                     ThingOwner owner = core.GetDirectlyHeldThings();
                     if (owner == null || !owner.Contains(t)) continue;
 
                     // 不抢别人已经预订的料（建造工 / 另一个搬运工）
-                    if (map.reservationManager != null &&
-                        map.reservationManager.IsReservedByAnyoneOf(t, Faction.OfPlayer)) continue;
+                    Map itemMap = core.Map;
+                    if (itemMap != null && itemMap.reservationManager != null
+                        && itemMap.reservationManager.IsReservedByAnyoneOf(t, Faction.OfPlayer))
+                    {
+                        continue;
+                    }
 
-                    int take = Math.Min(want, t.stackCount);
+                    // 尊重制作代理按量认领余量
+                    int free = UniversalStorageCore.GetAvailableStackCount(t);
+                    if (free <= 0) continue;
+
+                    int take = Math.Min(want, free);
                     if (take <= 0) continue;
 
                     int before = t.stackCount;
@@ -194,10 +194,6 @@ namespace DigitalStorage.Core
                     want -= moved;
                 }
             }
-
-            tmpEntries.Clear();
-            tmpThings.Clear();
-            tmpAlreadyLoading.Clear();
         }
     }
 }

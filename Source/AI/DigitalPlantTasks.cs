@@ -314,13 +314,17 @@ namespace DigitalStorage.AI
 
         public override void Work(Pawn pawn, Map map, float speedMult)
         {
-            if (Abort || done || plantDef == null) return;
+            if (Abort || done || plantDef == null || plantDef.plant == null) return;
 
             // 原版 JobDriver_PlantSow.tickIntervalAction：sowWorkDone += PlantWorkSpeed * delta
-            // （播种不吃 Growth 那一项）
-            workDone += speedMult;
-            StrikeCount++;
-            if (workDone < plantDef.plant.sowWork) return;
+            // 等待完成预算时不再继续累加 workDone 和 StrikeCount
+            float needed = plantDef.plant.sowWork;
+            if (workDone < needed)
+            {
+                workDone += speedMult;
+                StrikeCount++;
+                if (workDone < needed) return;
+            }
             if (!DigitalWorkBudget.AllowCompletion()) return;   // 超预算：下一 tick 再落苗
 
             // ---- 落苗前的最后一道复查（照抄原版 goto 那道 toil 的三条 FailOn）----
@@ -394,10 +398,15 @@ namespace DigitalStorage.AI
             }
             if (!ok) return null;
 
-            // 这件活的目标仍然是一个 Thing（植株）⇒ 认领/表现/失效判定走既有那套，
-            // 不需要格子认领（我们直接占住植株）。
+            // 这件活的目标仍然是一个 Thing（植株）⇒ 同步检查 Thing 认领表与殖民者预约，
+            // 且 Claim/Release 会同时维护 Thing 表和格子表，避免多代理重复收割同一株植物。
             Plant p = cell.GetPlant(map);
             if (p == null || p.Destroyed || !p.Spawned) return null;
+            if (DigitalWorkerClaims.OwnerOf(map, p) != null
+                || DigitalWorkerClaims.IsReservedByPlayerColonist(map, p))
+            {
+                return null;
+            }
 
             return new DigitalTask_PlantHarvest { target = p, comp = comp };
         }
@@ -411,10 +420,40 @@ namespace DigitalStorage.AI
     public class DigitalTask_PlantHarvest : DigitalTask
     {
         private float workDone;
+        private IntVec3 claimedCell = IntVec3.Invalid;
 
         public override string Label
         {
             get { return "DS_Task_Reap".Translate().ToString(); }
+        }
+
+        public override void Claim(Map map, CompDigitalWorker me)
+        {
+            base.Claim(map, me);
+            if (target != null && map != null && me != null)
+            {
+                IntVec3 pos = target.PositionHeld;
+                if (pos.IsValid)
+                {
+                    claimedCell = pos;
+                    DigitalWorkerClaims.TryClaimCell(map, pos, me);
+                }
+            }
+        }
+
+        public override void Release(Map map, CompDigitalWorker me)
+        {
+            base.Release(map, me);
+            if (map == null || me == null) return;
+            if (claimedCell.IsValid)
+            {
+                DigitalWorkerClaims.ReleaseCell(map, claimedCell, me);
+                claimedCell = IntVec3.Invalid;
+            }
+            else if (target != null && target.PositionHeld.IsValid)
+            {
+                DigitalWorkerClaims.ReleaseCell(map, target.PositionHeld, me);
+            }
         }
 
         public override bool StillValid(Pawn pawn, Map map)
@@ -441,9 +480,13 @@ namespace DigitalStorage.AI
             Plant p = target as Plant;
             if (p == null || p.Destroyed) return;
 
-            workDone += DigitalPlantWork.WorkPerTick(speedMult, p);
-            StrikeCount++;
-            if (workDone < p.def.plant.harvestWork) return;
+            float needed = p.def.plant.harvestWork;
+            if (workDone < needed)
+            {
+                workDone += DigitalPlantWork.WorkPerTick(speedMult, p);
+                StrikeCount++;
+                if (workDone < needed) return;
+            }
             if (!DigitalWorkBudget.AllowCompletion()) return;   // 超预算：下一 tick 再收
 
             DigitalPlantWork.Harvest(pawn, p, true);

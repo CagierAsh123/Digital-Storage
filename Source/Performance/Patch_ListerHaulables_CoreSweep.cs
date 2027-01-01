@@ -158,11 +158,15 @@ namespace DigitalStorage.Performance
             HaulDestinationManager mgr = (map == null) ? null : map.haulDestinationManager;
             if (mgr == null) return true;
 
+            ThingOwner held = core.GetDirectlyHeldThings();
+            if (held == null || held.Count == 0) return false;
+
             StoragePriority mine = StoragePriority.Unstored;
             StorageSettings mineSettings = core.GetStoreSettings();
             if (mineSettings != null) mine = mineSettings.Priority;
 
-            // ① 格子型储存（储存区 / 货架）
+            // ① 格子型储存（储存区 / 货架）：仅在真有空位或可补堆且与核心库存筛选有交集时返回 true，
+            // 消除工作台旁满容高优先级小货架导致的周期全核心重算卡顿。
             List<SlotGroup> groups = mgr.AllGroupsListInPriorityOrder;
             if (groups != null)
             {
@@ -173,7 +177,10 @@ namespace DigitalStorage.Performance
                     StorageSettings gs = g.Settings;
                     StoragePriority p = (gs == null) ? StoragePriority.Unstored : gs.Priority;
                     if (p <= mine) break;
-                    if (g.parent.HaulDestinationEnabled) return true;
+                    if (!g.parent.HaulDestinationEnabled) continue;
+                    List<IntVec3> cells = g.CellsList;
+                    if (cells == null || cells.Count == 0) continue;
+                    if (SlotGroupNeedsAnyFromCore(map, g, cells, held)) return true;
                 }
             }
 
@@ -188,7 +195,61 @@ namespace DigitalStorage.Performance
                     StorageSettings ds = d.GetStoreSettings();
                     StoragePriority p = (ds == null) ? StoragePriority.Unstored : ds.Priority;
                     if (p <= mine) break;
-                    if (d.HaulDestinationEnabled) return true;
+                    if (!d.HaulDestinationEnabled) continue;
+                    IThingHolder holder = d as IThingHolder;
+                    ThingOwner destOwner = (holder != null) ? holder.GetDirectlyHeldThings() : null;
+                    for (int j = 0; j < held.Count; j++)
+                    {
+                        Thing t = held[j];
+                        if (t == null || t.Destroyed || !d.Accepts(t)) continue;
+                        if (destOwner == null || destOwner.GetCountCanAccept(t, true) > 0) return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool SlotGroupNeedsAnyFromCore(Map map, SlotGroup sg, List<IntVec3> cells, ThingOwner coreHeld)
+        {
+            bool hasEmptySlot = false;
+            List<Thing> partialStacks = null;
+
+            for (int c = 0; c < cells.Count; c++)
+            {
+                IntVec3 cell = cells[c];
+                if (!cell.IsValid || !cell.InBounds(map)) continue;
+                int maxItems = cell.GetMaxItemsAllowedInCell(map);
+                List<Thing> thingsAtCell = map.thingGrid.ThingsListAtFast(cell);
+                int itemCount = 0;
+                for (int k = 0; k < thingsAtCell.Count; k++)
+                {
+                    Thing existing = thingsAtCell[k];
+                    if (existing == null || existing.def.category != ThingCategory.Item) continue;
+                    itemCount++;
+                    if (existing.stackCount < existing.def.stackLimit)
+                    {
+                        if (partialStacks == null) partialStacks = new List<Thing>(4);
+                        partialStacks.Add(existing);
+                    }
+                }
+                if (itemCount < maxItems)
+                {
+                    hasEmptySlot = true;
+                    break;
+                }
+            }
+
+            if (!hasEmptySlot && partialStacks == null) return false;
+
+            for (int i = 0; i < coreHeld.Count; i++)
+            {
+                Thing t = coreHeld[i];
+                if (t == null || t.Destroyed || !sg.Settings.AllowedToAccept(t)) continue;
+                if (hasEmptySlot) return true;
+                for (int p = 0; p < partialStacks.Count; p++)
+                {
+                    if (partialStacks[p].CanStackWith(t)) return true;
                 }
             }
 

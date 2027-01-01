@@ -77,6 +77,13 @@ namespace DigitalStorage.Core
             }
         }
 
+        /// <summary>跨档/新档重置等级缓存，防止上一档 Lv4 缓存泄漏到新档或低级存档。</summary>
+        public static void ResetCache()
+        {
+            cachedLevel = 1;
+            cachedTick = int.MinValue;
+        }
+
         private static void Ensure()
         {
             // 满级：研究只增不减，此后无新信息可查。

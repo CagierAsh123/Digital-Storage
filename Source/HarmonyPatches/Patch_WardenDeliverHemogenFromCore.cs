@@ -63,6 +63,8 @@ namespace DigitalStorage.HarmonyPatches
         /// </summary>
         private static Thing TakeUsablePack(Pawn warden, Pawn prisoner, Room prisonerRoom)
         {
+            if (warden == null || warden.MapHeld == null || !UniversalStorageCore.CanPawnUseCore(warden)) return null;
+
             int now = Find.TickManager.TicksGame;
 
             Prepared prepared;
@@ -80,13 +82,12 @@ namespace DigitalStorage.HarmonyPatches
             Thing pack = HaulSourceContents.FindBestIncludingRemote(
                 warden.MapHeld, null,
                 x => x.def == ThingDefOf.HemogenPack
-                     && !x.IsForbidden(warden)
-                     && warden.CanReserve(x)
+                     && UniversalStorageCore.IsCoreItemReservableForPawn(x, warden)
                      && RoomOfStorage(x) != prisonerRoom);
             if (pack == null) return null;
 
-            Thing taken = HaulSourceContents.ExtractToFeet(pack, 1, warden);
-            if (taken == null) return null;
+            Thing taken;
+            if (!UniversalStorageCore.TryExtractForPawn(pack, 1, warden, out taken)) return null;
 
             preparedByWarden[warden] = new Prepared { Pack = taken, Prisoner = prisoner, Tick = now };
             return taken;
@@ -143,7 +144,12 @@ namespace DigitalStorage.HarmonyPatches
         /// <summary>容器内容物本身未 Spawned，房间要看它的宿主建筑（与 :44 的 <c>pack.GetRoom() != 囚犯房</c> 同义）。</summary>
         private static Room RoomOfStorage(Thing stored)
         {
-            return (stored?.ParentHolder as Thing)?.GetRoom();
+            Thing holderThing = stored != null ? stored.ParentHolder as Thing : null;
+            if (holderThing != null && holderThing.Spawned)
+            {
+                return holderThing.GetRoom();
+            }
+            return null;
         }
     }
 }

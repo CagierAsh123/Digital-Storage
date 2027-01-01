@@ -151,8 +151,8 @@ private const float NavWidth = 116f;
         {
             stock.Clear();
             Map map = Find.CurrentMap;
-            if (map == null) return;
-            List<Building_StorageCore> cores = CoreFinder.AllUsableCores(map);
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectUsableCoresLocalFirst(map, cores);
             for (int i = 0; i < cores.Count; i++)
             {
                 ThingOwner held = cores[i].GetDirectlyHeldThings();

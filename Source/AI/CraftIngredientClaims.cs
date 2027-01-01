@@ -200,20 +200,20 @@ namespace DigitalStorage.AI
                     continue;
                 }
 
-                // 线已经放手（ClearAll 把 Bench 置空）却还有认领 ⇒ 是异常路径漏掉的，收掉。
-                // 注意**不能**用 Ingredients == null 判：取活过程中它本来就是 null。
-                bool stale = false;
-                for (int i = 0; i < list.Count; i++)
+                // 仅移除已失效的认领条目（例如 ClearAll 把 Bench 置空），保留同一堆上其它在产线的合法认领！
+                for (int i = list.Count - 1; i >= 0; i--)
                 {
                     Claim c = list[i];
-                    if (c == null) continue;
+                    if (c == null)
+                    {
+                        list.RemoveAt(i);
+                        continue;
+                    }
                     CraftLine line = c.Owner as CraftLine;
-                    if (line != null && line.Bench == null) { stale = true; break; }
-                }
-                if (stale)
-                {
-                    tmp.Add(t);
-                    continue;
+                    if (c.Owner == null || (line != null && line.Bench == null))
+                    {
+                        list.RemoveAt(i);
+                    }
                 }
 
                 // 堆变小了（被真人/别的线拿走几件）：把认领按顺序夹回堆数，
@@ -222,7 +222,6 @@ namespace DigitalStorage.AI
                 for (int i = 0; i < list.Count; i++)
                 {
                     Claim c = list[i];
-                    if (c == null) continue;
                     if (budget <= 0)
                     {
                         list.RemoveAt(i);

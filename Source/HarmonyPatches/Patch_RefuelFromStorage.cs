@@ -22,22 +22,17 @@ namespace DigitalStorage.HarmonyPatches
     {
         static void Postfix(Pawn pawn, Thing refuelable, ref Thing __result)
         {
-            if (__result != null || pawn?.Map == null || refuelable == null) return;
+            if (__result != null || pawn?.Map == null || refuelable == null || !UniversalStorageCore.CanPawnUseCore(pawn)) return;
 
             CompRefuelable comp = refuelable.TryGetComp<CompRefuelable>();
-            if (comp == null) return;
+            ThingFilter filter = comp != null && comp.Props != null ? comp.Props.fuelFilter : null;
+            if (filter == null || comp.GetFuelCountToFullyRefuel() <= 0) return;
 
-            ThingFilter filter = comp.Props.fuelFilter;
-            if (filter == null) return;
-
-            int needed = comp.GetFuelCountToFullyRefuel();
-            if (needed <= 0) return;
-
-            Thing best = HaulSourceContents.FindBestIncludingRemote(pawn.Map, null, t => filter.Allows(t.def));
-            if (best == null) return;
-
-            Thing taken = HaulSourceContents.ExtractToFeet(best, needed, pawn);
-            if (taken != null) __result = taken;
+            // 纯只读查询：由 StartJob 延迟物化
+            Thing best = HaulSourceContents.FindBestIncludingRemote(
+                pawn.Map, null,
+                t => filter.Allows(t) && UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn));
+            if (best != null) __result = best;
         }
     }
 }

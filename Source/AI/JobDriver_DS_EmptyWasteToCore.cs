@@ -102,10 +102,17 @@ namespace DigitalStorage.AI
             yield return Toils_General.Do(() =>
             {
                 Thing container = Container;
-                if (container == null) return;
-                if (container.TryGetInnerInteractableThingOwner().TryDropAll(pawn.Position, pawn.Map, ThingPlaceMode.Near))
+                ThingOwner inner = container != null ? container.TryGetInnerInteractableThingOwner() : null;
+                if (inner != null && inner.TryDropAll(pawn.Position, pawn.Map, ThingPlaceMode.Near, (dropped, _) =>
                 {
-                    container.TryGetComp<CompThingContainer>()?.Props.dropEffecterDef?.Spawn(container, Map).Cleanup();
+                    // 落地的废料若与地面已有废料堆合并，原 TargetIndex.C 会被销毁；回调实时更新目标
+                    if (dropped != null && !dropped.Destroyed)
+                    {
+                        job.SetTarget(WasteInd, dropped);
+                    }
+                }))
+                {
+                    container.TryGetComp<CompThingContainer>()?.Props?.dropEffecterDef?.Spawn(container, Map)?.Cleanup();
                 }
             });
 

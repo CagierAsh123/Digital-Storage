@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using DigitalStorage.AI;
 using DigitalStorage.Components;
+using RimWorld;
 using Verse;
 
 namespace DigitalStorage.Core
@@ -100,12 +101,49 @@ namespace DigitalStorage.Core
         /// </summary>
         public static bool TryIngestUnspawned(Building_StorageCore target, Thing t)
         {
-            if (target == null || t == null || t.Destroyed) return false;
-            if (target.Map == null || t.Spawned || t.holdingOwner != null) return false;
-            if (!target.Accepts(t)) return false;
-            int count = t.stackCount;
-            if (target.GetDirectlyHeldThings().GetCountCanAccept(t) < count) return false;
-            return target.TryStore(t, count) == count;
+            if (target == null || t == null || t.Destroyed || t.Spawned || t.holdingOwner != null) return false;
+            Map map = target.Map;
+            if (map == null || CompAutoIngest.IsRecentlyWithdrawn(t)) return false;
+
+            int stackCount = t.stackCount;
+            if (stackCount <= 0) return false;
+
+            Building_StorageCore bestCore = null;
+            StoragePriority bestPrio = StoragePriority.Unstored;
+            int bestDistSq = int.MaxValue;
+            IntVec3 anchor = target.Position;
+
+            List<IHaulDestination> dests = map.haulDestinationManager != null
+                ? map.haulDestinationManager.AllHaulDestinationsListInPriorityOrder
+                : null;
+            if (dests != null)
+            {
+                for (int i = 0; i < dests.Count; i++)
+                {
+                    Building_StorageCore core = dests[i] as Building_StorageCore;
+                    if (core == null) continue;
+                    if (!CompAutoIngest.IsCoreAutoIngestAllowed(core, requireResearchedIfOff: true)) continue;
+
+                    StorageSettings st = core.GetStoreSettings();
+                    StoragePriority prio = st != null ? st.Priority : StoragePriority.Normal;
+                    if (bestCore != null && prio < bestPrio) break;
+                    if (!core.Accepts(t)) continue;
+
+                    ThingOwner held = core.GetDirectlyHeldThings();
+                    if (held == null || held.GetCountCanAccept(t, true) < stackCount) continue;
+
+                    int distSq = (core.Position - anchor).LengthHorizontalSquared;
+                    if (bestCore == null || prio > bestPrio || distSq < bestDistSq)
+                    {
+                        bestCore = core;
+                        bestPrio = prio;
+                        bestDistSq = distSq;
+                    }
+                }
+            }
+
+            if (bestCore == null) return false;
+            return bestCore.TryStore(t, stackCount) == stackCount;
         }
     }
 }

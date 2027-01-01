@@ -50,20 +50,18 @@ namespace DigitalStorage.HarmonyPatches
         static void Postfix(Pawn pawn, ThingDef drugDef, int desired, ref Thing __result)
         {
             if (__result != null) return;
-            if (drugDef == null || desired <= 0) return;   // :37 已按库存算好还差几件；<=0 表示不差
-            if (!ConsumePatchUtil.PawnMayUseCore(pawn)) return;
-            if (!drugDef.IsDrug) return;                   // :57
+            if (drugDef == null || desired <= 0 || !drugDef.IsDrug) return;
+            if (pawn?.MapHeld == null || !UniversalStorageCore.CanPawnUseCore(pawn)) return;
 
-            // 与 :55-:72 的 validator 同口径：不禁用 + 可预约（数量按 min(堆量, 需要数) 预约）。
             Thing found = Patch_TakeToInventoryFromCore.FindInStorage(
                 pawn,
                 x => x.def == drugDef
-                     && !x.IsForbidden(pawn)
-                     && pawn.CanReserve(x, 10, Mathf.Min(x.stackCount, desired)));
-            if (found == null) return;
-
-            Thing taken = Patch_TakeToInventoryFromCore.TakeToFeet(pawn, found, desired);
-            if (taken != null) __result = taken;
+                     && UniversalStorageCore.IsCoreItemReservableForPawn(x, pawn, 10, Mathf.Min(x.stackCount, desired)));
+            Thing extracted;
+            if (found != null && UniversalStorageCore.TryExtractForPawn(found, desired, pawn, out extracted))
+            {
+                __result = extracted;
+            }
         }
     }
 
@@ -74,21 +72,20 @@ namespace DigitalStorage.HarmonyPatches
         static void Postfix(Pawn pawn, ThingDef thingDef, ref Thing __result)
         {
             if (__result != null || thingDef == null) return;
-            if (!ConsumePatchUtil.PawnMayUseCore(pawn)) return;
+            if (pawn?.MapHeld == null || !UniversalStorageCore.CanPawnUseCore(pawn)) return;
 
             int desired = DesiredFor(pawn, thingDef);
             if (desired <= 0) return;
 
-            // 与 :49-:60 的 validator 同口径。
             Thing found = Patch_TakeToInventoryFromCore.FindInStorage(
                 pawn,
                 x => x.def == thingDef
-                     && !x.IsForbidden(pawn)
-                     && pawn.CanReserve(x, 10));
-            if (found == null) return;
-
-            Thing taken = Patch_TakeToInventoryFromCore.TakeToFeet(pawn, found, desired);
-            if (taken != null) __result = taken;
+                     && UniversalStorageCore.IsCoreItemReservableForPawn(x, pawn, 10, -1));
+            Thing extracted;
+            if (found != null && UniversalStorageCore.TryExtractForPawn(found, desired, pawn, out extracted))
+            {
+                __result = extracted;
+            }
         }
 
         /// <summary>

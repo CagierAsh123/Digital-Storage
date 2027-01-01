@@ -60,16 +60,34 @@ namespace DigitalStorage.Core
             }
             if (num >= item.stackCount) return item.stackCount;
 
-            if (canMergeWithExistingStacks)
+            if (canMergeWithExistingStacks && item.def.stackLimit > 1)
             {
-                for (int i = 0, count = Count; i < count; i++)
+                Building_StorageCore core = Owner as Building_StorageCore;
+                if (core != null)
                 {
-                    Thing at = GetAt(i);
-                    if (at == null || at.def == null) continue;
-                    if (at.stackCount < at.def.stackLimit && at.CanStackWith(item))
+                    List<Thing> stacks = CoreInventoryIndex.GetStacksOfDef(core, item.def);
+                    for (int i = 0; i < stacks.Count; i++)
                     {
-                        num += (long)(at.def.stackLimit - at.stackCount);
-                        if (num >= item.stackCount) return item.stackCount;
+                        Thing at = stacks[i];
+                        if (at == null || at.Destroyed || at.holdingOwner != this) continue;
+                        if (at.stackCount < at.def.stackLimit && at.CanStackWith(item))
+                        {
+                            num += (long)(at.def.stackLimit - at.stackCount);
+                            if (num >= item.stackCount) return item.stackCount;
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = 0, count = Count; i < count; i++)
+                    {
+                        Thing at = GetAt(i);
+                        if (at == null || at.def == null) continue;
+                        if (at.stackCount < at.def.stackLimit && at.CanStackWith(item))
+                        {
+                            num += (long)(at.def.stackLimit - at.stackCount);
+                            if (num >= item.stackCount) return item.stackCount;
+                        }
                     }
                 }
             }
@@ -112,6 +130,22 @@ namespace DigitalStorage.Core
             // 整堆接口必须全部可收, 避免失败前已部分合堆
             if (GetCountCanAccept(item, canMergeWithExistingStacks) < item.stackCount) return false;
             if (!OwnerAllowsInsert(item)) return false;
+
+            if (canMergeWithExistingStacks && item.def != null && item.def.stackLimit > 1 && !item.Spawned)
+            {
+                Building_StorageCore core = Owner as Building_StorageCore;
+                if (core != null)
+                {
+                    int want = item.stackCount;
+                    int merged = CoreInventoryIndex.TryMergeIntoExistingStacks(core, item, want);
+                    if (merged >= want || item.Destroyed || item.stackCount <= 0)
+                    {
+                        return true;
+                    }
+                    // 同 def 现有堆已全部填满，直接跳过原版 O(N) 合并扫描
+                    return base.TryAdd(item, false);
+                }
+            }
             return base.TryAdd(item, canMergeWithExistingStacks);
         }
 
@@ -123,6 +157,20 @@ namespace DigitalStorage.Core
             if (!OwnerAllowsInsert(item)) return 0;
             int accepted = Math.Min(count, GetCountCanAccept(item, canMergeWithExistingStacks));
             if (accepted <= 0) return 0;
+
+            if (canMergeWithExistingStacks && item.def != null && item.def.stackLimit > 1 && !item.Spawned)
+            {
+                Building_StorageCore core = Owner as Building_StorageCore;
+                if (core != null)
+                {
+                    int merged = CoreInventoryIndex.TryMergeIntoExistingStacks(core, item, accepted);
+                    if (merged >= accepted || item.Destroyed || item.stackCount <= 0)
+                    {
+                        return merged;
+                    }
+                    return merged + base.TryAdd(item, accepted - merged, false);
+                }
+            }
             return base.TryAdd(item, accepted, canMergeWithExistingStacks);
         }
 
@@ -169,7 +217,7 @@ namespace DigitalStorage.Core
         {
             if (maxMerges <= 0 || Count < 2) return 0;
             Building_StorageCore core = Owner as Building_StorageCore;
-            if (core == null || !core.Spawned) return 0;
+            if (core == null || !core.Spawned || !core.IsUsableNow) return 0;
             Map map = core.Map;
             if (map == null) return 0;
 
@@ -201,8 +249,16 @@ namespace DigitalStorage.Core
                     if (piece == null) break;
                     if (!dst.TryAbsorbStack(piece, true))
                     {
-                        // 并失败（极少）：塞回去，再换一对
-                        TryAdd(piece, true);
+                        // 并失败（极少）：无损退回（原堆 → TryAdd → AddLoaded），绝不丢货
+                        if (!piece.Destroyed && piece.stackCount > 0)
+                        {
+                            bool restored = (!src.Destroyed && src.TryAbsorbStack(piece, false))
+                                || TryAdd(piece, true);
+                            if (!restored && !piece.Destroyed && piece.stackCount > 0 && piece.holdingOwner == null)
+                            {
+                                AddLoaded(piece);
+                            }
+                        }
                         break;
                     }
                     merges++;
@@ -215,8 +271,9 @@ namespace DigitalStorage.Core
         /// <summary>这一堆此刻能不能动：被预订单或制作代理认领的都不能并。</summary>
         private static bool StackIsBusy(Thing t, Map map)
         {
-            if (CraftIngredientClaims.OwnerOf(t) != null) return true;
-            if (map != null && map.reservationManager.IsReservedByAnyoneOf(t, Faction.OfPlayer)) return true;
+            if (CraftIngredientClaims.ClaimedTotal(t) > 0) return true;
+            if (map != null && map.reservationManager != null
+                && map.reservationManager.IsReservedByAnyoneOf(t, Faction.OfPlayer)) return true;
             return false;
         }
 
@@ -224,6 +281,7 @@ namespace DigitalStorage.Core
         {
             item.holdingOwner = this;
             InnerListForReading.Add(item);
+            CoreInventoryIndex.MarkDirty(this);
         }
     }
 }

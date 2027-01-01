@@ -49,31 +49,33 @@ namespace DigitalStorage.HarmonyPatches
         private static readonly MethodInfo ShouldPaintCellMi =
             AccessTools.Method(typeof(WorkGiver_PaintFloor), "ShouldPaintCell");
 
-        // 同 tick 内 HasJobOnThing/HasJobOnCell 会为每个候选目标问一遍染料，
-        // 而核心库存扫描是 O(核心数×内容物)，所以按 (地图, tick) 记忆一次。
         private static int memoTick = -1;
         private static Map memoMap;
+        private static Pawn memoPawn;
         private static Thing memoDye;
 
-        /// <summary>核心里还能用的染料（未销毁、未被禁用、没被禁止）。</summary>
+        /// <summary>核心里还能用的染料（按 (Map, Tick, Pawn) 缓存，并校验预约与制作代理认领余量）。</summary>
         internal static Thing FindDyeInStorage(Pawn pawn)
         {
-            Map map = pawn?.MapHeld;
-            if (map == null) return null;
+            Map map = pawn != null ? pawn.MapHeld : null;
+            if (map == null || !UniversalStorageCore.CanPawnUseCore(pawn)) return null;
 
             int now = Find.TickManager.TicksGame;
-            if (memoMap == map && memoTick == now)
+            if (memoMap == map && memoTick == now && memoPawn == pawn)
             {
-                if (memoDye != null && !memoDye.Destroyed && memoDye.stackCount > 0) return memoDye;
+                if (memoDye != null && !memoDye.Destroyed && UniversalStorageCore.IsCoreItemReservableForPawn(memoDye, pawn))
+                {
+                    return memoDye;
+                }
                 memoDye = null;
             }
-            else
-            {
-                memoMap = map;
-                memoTick = now;
-                memoDye = HaulSourceContents.FindBestIncludingRemote(
-                    map, null, t => t.def == ThingDefOf.Dye && !t.IsForbidden(pawn));
-            }
+
+            memoMap = map;
+            memoTick = now;
+            memoPawn = pawn;
+            memoDye = HaulSourceContents.FindBestIncludingRemote(
+                map, null,
+                t => t.def == ThingDefOf.Dye && UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn));
             return memoDye;
         }
 
@@ -88,11 +90,11 @@ namespace DigitalStorage.HarmonyPatches
             Thing best = FindDyeInStorage(pawn);
             if (best == null) return null;
 
-            int amount = Mathf.Min(Mathf.Max(1, maxAmount), best.stackCount);
-            Thing placed = HaulSourceContents.ExtractToFeet(best, amount, pawn);
-            if (placed == null) return null;
+            Thing placed;
+            if (!UniversalStorageCore.TryExtractForPawn(best, Mathf.Max(1, maxAmount), pawn, out placed)) return null;
 
-            memoDye = null;          // 核心已经少了一叠，缓存作废
+            memoDye = null;
+            memoPawn = null;
             memoTick = -1;
 
             if (DigitalStorage.Settings.DigitalStorageSettings.enableDebugLog && ConsumePatchUtil.ShouldLog("PaintFromCore"))

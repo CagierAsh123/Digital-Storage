@@ -1,3 +1,5 @@
+using System;
+using DigitalStorage.AI;
 using DigitalStorage.Components;
 using HarmonyLib;
 using RimWorld;
@@ -61,6 +63,71 @@ namespace DigitalStorage.HarmonyPatches
             if (owner.WorkerIfCreated == claimant) return;   // 我们自己的工人要能过
 
             __result = false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ReservationManager), nameof(ReservationManager.CanReserve),
+        new[] { typeof(Pawn), typeof(LocalTargetInfo), typeof(int), typeof(int), typeof(ReservationLayerDef), typeof(bool) })]
+    internal static class Patch_ReservationManager_CanReserve_CraftProxy
+    {
+        private static void Postfix(Pawn claimant, LocalTargetInfo target, int stackCount, bool ignoreOtherReservations, ref bool __result)
+        {
+            if (!__result || claimant == null || ignoreOtherReservations || BillProbe.InBillProbe)
+            {
+                return;
+            }
+            Thing thing = target.Thing;
+            if (thing == null)
+            {
+                return;
+            }
+
+            // 1. Binary semaphore exclusion on benches actively mid-craft (forced player orders still override via ignoreOtherReservations).
+            // Under P/V, BenchOwnerOf ONLY returns non-null when a craft line is actively working (HasWork == true).
+            if (thing is Building && thing is IBillGiver && thing.MapHeld != null)
+            {
+                CompBillAutomation owner = CraftPVScheduler.BenchOwnerOf(thing.MapHeld, thing);
+                if (owner != null && owner.WorkerIfCreated != claimant)
+                {
+                    __result = false;
+                    return;
+                }
+            }
+
+            // 2. Counting semaphore exclusion on Storage Core ingredient stacks claimed by active crafts.
+            if (claimant.Spawned && thing.ParentHolder is Building_StorageCore)
+            {
+                if (CraftIngredientClaims.ClaimedTotal(thing) > 0)
+                {
+                    int free = CraftIngredientClaims.FreeAmountOf(thing);
+                    if (free <= 0 || (stackCount > 0 && stackCount > free))
+                    {
+                        __result = false;
+                    }
+                }
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(ReservationManager), nameof(ReservationManager.CanReserveStack),
+        new[] { typeof(Pawn), typeof(LocalTargetInfo), typeof(int), typeof(ReservationLayerDef), typeof(bool) })]
+    internal static class Patch_ReservationManager_CanReserveStack_CraftProxy
+    {
+        private static void Postfix(Pawn claimant, LocalTargetInfo target, bool ignoreOtherReservations, ref int __result)
+        {
+            if (__result <= 0 || claimant == null || ignoreOtherReservations || BillProbe.InBillProbe || !claimant.Spawned)
+            {
+                return;
+            }
+            Thing thing = target.Thing;
+            if (thing != null && thing.ParentHolder is Building_StorageCore && CraftIngredientClaims.ClaimedTotal(thing) > 0)
+            {
+                int free = CraftIngredientClaims.FreeAmountOf(thing);
+                if (free < __result)
+                {
+                    __result = Math.Max(0, free);
+                }
+            }
         }
     }
 }

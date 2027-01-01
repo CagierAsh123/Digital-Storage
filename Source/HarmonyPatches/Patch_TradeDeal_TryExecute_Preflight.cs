@@ -31,13 +31,15 @@ namespace DigitalStorage.HarmonyPatches
         private static void Prefix(TradeDeal __instance)
         {
             if (__instance == null) return;
-            // 赠礼模式不走付款，夹了反而会改玩家要送多少。
-            if (TradeSession.giftMode) return;
 
             try
             {
                 string notice = ClampOversold(__instance);
                 if (notice == null) return;
+                if (!TradeSession.giftMode)
+                {
+                    __instance.UpdateCurrencyCount();
+                }
                 Messages.Message("DS_TradePreflight_Clamped".Translate(notice), MessageTypeDefOf.CautionInput, false);
             }
             catch (Exception e)

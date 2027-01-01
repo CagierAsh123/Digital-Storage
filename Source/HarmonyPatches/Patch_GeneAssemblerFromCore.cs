@@ -37,10 +37,11 @@ namespace DigitalStorage.HarmonyPatches
             if (__result != null) return;
             if (pawn?.Map == null) return;
             if (!ModsConfig.BiotechActive) return;
-            if (!ConsumePatchUtil.PawnMayUseCore(pawn)) return;
+            if (!UniversalStorageCore.CanPawnUseCore(pawn)) return;
 
             Thing best = HaulSourceContents.FindBestIncludingRemote(
-                pawn.Map, null, t => t.def == ThingDefOf.ArchiteCapsule && !t.IsForbidden(pawn));
+                pawn.Map, null,
+                t => t.def == ThingDefOf.ArchiteCapsule && UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn));
             if (best == null) return;
 
             __result = best;

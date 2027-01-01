@@ -17,6 +17,7 @@ namespace DigitalStorage.HarmonyPatches
             ManualInstallAll(harmony);
             // 第三方定向兼容（可选 mod）：必须在 PatchAll 之后单独装，失败也不能影响本 mod 的补丁
             Compatibility.PhinixCompatPatch.Install(harmony);
+            Compatibility.SoftCompatAdapters.Install(harmony);
             // Pick Up And Haul：现在是**兼容**不是互斥（结论见 PickUpAndHaulCompat 类注释）。
             // 加载顺序有讲究：必须在 PatchAll 之前探明它是否在场吗？——不需要，这里只是打一行日志；
             // 真正决定自动收纳闸门的是运行期的 PickUpAndHaulCompat.YieldToJobTargets。

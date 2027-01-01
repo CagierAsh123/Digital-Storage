@@ -134,7 +134,7 @@ namespace DigitalStorage.HarmonyPatches
 
         private static bool PrefixInner(Designator_Build __instance)
         {
-            if (Patch_DesignatorBuild_ProcessInput_Transpiler.Applied) return true;
+            if (Patch_DesignatorBuild_ProcessInput_Transpiler.Applied && !HasUncountedCoreStuff(__instance)) return true;
 
             var thingDef = __instance.PlacingDef as ThingDef;
             if (thingDef == null || !thingDef.MadeFromStuff) return true;
@@ -197,6 +197,66 @@ namespace DigitalStorage.HarmonyPatches
                     result.Add(d);
             }
             tmpStuffThings.Clear();
+        }
+
+        /// <summary>
+        /// 当任意本地或跨图己方核心中存在本地地图 resourceCounter.AllCountedAmounts 尚未收录的可用建材时
+        /// （例如远程独有建材、CountAsResource == false 的 Mod 建材或尚未刷新的核心建材），
+        /// 允许兜底菜单接管以确保选材菜单完整展示核心内材料。
+        /// </summary>
+        private static bool HasUncountedCoreStuff(Designator_Build designator)
+        {
+            ThingDef placingDef = designator != null ? designator.PlacingDef as ThingDef : null;
+            if (placingDef == null || !placingDef.MadeFromStuff) return false;
+
+            Map localMap = designator.Map;
+            if (localMap == null || localMap.resourceCounter == null || localMap.resourceCounter.AllCountedAmounts == null)
+            {
+                return false;
+            }
+
+            List<Map> maps = Find.Maps;
+            if (maps == null || maps.Count == 0) return false;
+
+            Dictionary<ThingDef, int> counted = localMap.resourceCounter.AllCountedAmounts;
+            for (int m = 0; m < maps.Count; m++)
+            {
+                Map map = maps[m];
+                if (map == null || map.haulDestinationManager == null) continue;
+
+                List<IHaulSource> sources = map.haulDestinationManager.AllHaulSourcesListForReading;
+                if (sources == null) continue;
+
+                for (int i = 0; i < sources.Count; i++)
+                {
+                    Building_StorageCore core = sources[i] as Building_StorageCore;
+                    if (core == null
+                        || !UniversalStorageCore.IsCoreOwnedByPlayer(core)
+                        || !core.IsUsableNow
+                        || !core.HaulSourceEnabled)
+                    {
+                        continue;
+                    }
+                    Dictionary<ThingDef, List<Thing>> byDef = CoreInventoryIndex.GetByDefMap(core);
+                    if (byDef == null || byDef.Count == 0) continue;
+
+                    foreach (KeyValuePair<ThingDef, List<Thing>> kv in byDef)
+                    {
+                        ThingDef stuffDef = kv.Key;
+                        if (stuffDef == null || kv.Value == null || kv.Value.Count == 0
+                            || !stuffDef.IsStuff || stuffDef.stuffProps == null
+                            || !stuffDef.stuffProps.CanMake(placingDef))
+                        {
+                            continue;
+                        }
+                        if (!counted.ContainsKey(stuffDef))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
         }
     }
 

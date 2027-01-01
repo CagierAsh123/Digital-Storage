@@ -339,6 +339,11 @@ namespace DigitalStorage.AI
         private static readonly Dictionary<WorkTypeDef, List<WorkGiver>> giversCache =
             new Dictionary<WorkTypeDef, List<WorkGiver>>();
 
+        static DigitalTaskRegistry()
+        {
+            DigitalUniversalConstructRegistry.RegisterInto(All);
+        }
+
         /// <summary>
         /// 这个工作类型下**所有有适配器**的 WorkGiver（按 Defs 加载顺序）。
         ///
@@ -372,6 +377,31 @@ namespace DigitalStorage.AI
 
                 found.Add(w);
             }
+
+            // 将原版挂在 Art 下的涂装/去漆 WorkGiver 直接接入 Construction 扫描，
+            // 让建造代理与超凡代理都能执行涂装而不把雕刻台等 Art 工作引入建造代理。
+            if (workType == WorkTypeDefOf.Construction)
+            {
+                for (int i = 0; i < all.Count; i++)
+                {
+                    WorkGiverDef wgDef = all[i];
+                    Type gc = wgDef != null ? wgDef.giverClass : null;
+                    if (gc == null) continue;
+                    if (typeof(WorkGiver_PaintBuilding).IsAssignableFrom(gc)
+                        || typeof(WorkGiver_PaintFloor).IsAssignableFrom(gc)
+                        || typeof(WorkGiver_RemovePaintBuilding).IsAssignableFrom(gc)
+                        || typeof(WorkGiver_RemovePaintFloor).IsAssignableFrom(gc)
+                        || typeof(WorkGiver_Open).IsAssignableFrom(gc))
+                    {
+                        WorkGiver worker = wgDef.Worker;
+                        if (worker != null && !found.Contains(worker))
+                        {
+                            found.Add(worker);
+                        }
+                    }
+                }
+            }
+
             giversCache[workType] = found;
             return found;
         }
@@ -387,12 +417,25 @@ namespace DigitalStorage.AI
         public static List<WorkTypeDef> ExpandFollowed(List<WorkTypeDef> configured)
         {
             List<WorkTypeDef> list = new List<WorkTypeDef>();
+            bool artExplicitlyConfigured = false;
+            bool basicExplicitlyConfigured = false;
             if (configured != null)
             {
                 for (int i = 0; i < configured.Count; i++)
                 {
                     WorkTypeDef wt = configured[i];
-                    if (wt != null && !list.Contains(wt)) list.Add(wt);
+                    if (wt != null && !list.Contains(wt))
+                    {
+                        list.Add(wt);
+                        if (wt.defName == "Art")
+                        {
+                            artExplicitlyConfigured = true;
+                        }
+                        else if (wt.defName == "BasicWorker")
+                        {
+                            basicExplicitlyConfigured = true;
+                        }
+                    }
                 }
             }
 
@@ -407,7 +450,12 @@ namespace DigitalStorage.AI
                     List<WorkTypeDef> follow = adapter.FollowedWorkTypes;
                     for (int f = 0; f < follow.Count; f++)
                     {
-                        if (!list.Contains(follow[f])) list.Add(follow[f]);
+                        WorkTypeDef followedWt = follow[f];
+                        if (followedWt == null) continue;
+                        // 涂装与打开容器适配器已在 FindGivers(Construction) 中直连，禁止 ExpandFollowed 把 Art / BasicWorker 污染进建造代理
+                        if (!artExplicitlyConfigured && followedWt.defName == "Art") continue;
+                        if (!basicExplicitlyConfigured && followedWt.defName == "BasicWorker") continue;
+                        if (!list.Contains(followedWt)) list.Add(followedWt);
                     }
                 }
             }
@@ -645,11 +693,13 @@ namespace DigitalStorage.AI
 
         public override IEnumerable<Thing> CandidateSet(Map map, Pawn pawn, WorkGiver_Scanner scanner)
         {
-            List<Thing> blueprints = map.listerThings.ThingsInGroup(ThingRequestGroup.Blueprint);
+            if (map == null || map.listerThings == null) return null;
             List<Thing> frames = map.listerThings.ThingsInGroup(ThingRequestGroup.BuildingFrame);
-            List<Thing> all = new List<Thing>(blueprints.Count + frames.Count);
-            all.AddRange(blueprints);
+            List<Thing> blueprints = map.listerThings.ThingsInGroup(ThingRequestGroup.Blueprint);
+            List<Thing> all = new List<Thing>(frames.Count + blueprints.Count);
+            // Frame 优先于 Blueprint，确保已转框的建筑先完成收尾
             all.AddRange(frames);
+            all.AddRange(blueprints);
             return all;
         }
 
@@ -699,39 +749,61 @@ namespace DigitalStorage.AI
             get { return target as Frame; }
         }
 
+        public override void Claim(Map map, CompDigitalWorker me)
+        {
+            base.Claim(map, me);
+            CrossProxyMaterialLease.AcquireForConstruct(this, map);
+        }
+
+        public override void Release(Map map, CompDigitalWorker me)
+        {
+            base.Release(map, me);
+            CrossProxyMaterialLease.Release(this, true);
+        }
+
         public override bool StillValid(Pawn pawn, Map map)
         {
-            if (target == null || target.Destroyed || !target.Spawned) return false;
+            if (target == null || target.Destroyed || !target.Spawned || map == null || pawn == null) return false;
+            if (!DigitalTaskAdapter_Construct.FactionMatches(pawn, target)) return false;
+
+            // P0-#2: 未认领准入时做完整检查；已被本代理认领后每 15 tick 复查一次重型条件
+            bool isActiveClaimed = comp != null && DigitalWorkerClaims.OwnerOf(map, target) == comp;
+            bool doHeavyCheck = !isActiveClaimed || ((Find.TickManager.TicksGame + target.thingIDNumber) % 15 == 0);
 
             Blueprint bp = target as Blueprint;
-            // 蓝图：等我们供料；核心凑不齐会自己放手（见 Work）。
-            // ⚠️ 阵营同样要查 —— 围攻袭击的沙袋/迫击炮蓝图属于袭击者，
-            // 放它过去就等于"用我们的材料替敌人转框+供料"（见 FactionMatches 的注释）。
             if (bp != null)
             {
-                if (!DigitalTaskAdapter_Construct.FactionMatches(pawn, bp)) return false;
-                // 挡路的**植物**照旧认领（Work 阶段 0 会把它割掉）；
-                // 物品/建筑不认领 —— 原版会派人把它搬走 / 拆掉（HandleBlockingThingJob），
-                // 我们不抢那种活，也就不会去碰 TryReplaceWithSolidThing 的 EndCurrentJob 分支。
-                Thing blocker = GenConstruct.FirstBlockingThing(bp, pawn);
-                if (blocker != null && !(blocker is Plant)) return false;
+                if (doHeavyCheck)
+                {
+                    Thing blocker = GenConstruct.FirstBlockingThing(bp, pawn);
+                    if (blocker != null && !(blocker is Plant)) return false;
+                    // 准入前预检核心可用材料（含跨图 + 尊重 CraftIngredientClaims 与跨代理 NAV 租约）
+                    return DigitalCoreMaterials.HasFreeMaterialsInCores(map, bp.TotalMaterialCost(), true, this);
+                }
                 return true;
             }
 
             Frame f = FrameTarget;
-            if (f == null) return false;
-            // 材料没齐 ⇒ 等阶段 1 供料。**不再要求 WorkLeft > 0**：
-            // "活干完了但没结算"的框（旧版本预算不足留下的残留、或别的路径中途放手）
-            // 也要继续认领 —— 阶段 2 会直接把它结算掉，等于自愈（见 Work 里的预算前置检查）。
-            if (!f.IsCompleted()) return false;
-            if (!DigitalTaskAdapter_Construct.FactionMatches(pawn, f)) return false;
-            if (f.IsBurning()) return false;
-            if (f.def.constructionSkillPrerequisite > 0 && pawn.skills != null
-                && pawn.skills.GetSkill(SkillDefOf.Construction).Level < f.def.constructionSkillPrerequisite)
+            if (f != null)
             {
-                return false;
+                if (doHeavyCheck)
+                {
+                    if (f.IsBurning()) return false;
+                    if (f.def.constructionSkillPrerequisite > 0 && pawn.skills != null
+                        && pawn.skills.GetSkill(SkillDefOf.Construction).Level < f.def.constructionSkillPrerequisite)
+                    {
+                        return false;
+                    }
+                    if (GenConstruct.FirstBlockingThing(f, pawn) != null) return false;
+                    if (!f.IsCompleted())
+                    {
+                        return DigitalCoreMaterials.HasFreeMaterialsForFrame(map, f, true, this);
+                    }
+                }
+                return true;
             }
-            return GenConstruct.FirstBlockingThing(f, pawn) == null;
+
+            return false;
         }
 
         public override float Progress01
@@ -779,6 +851,7 @@ namespace DigitalStorage.AI
                 // "there is an under terrain there" 被拒，而框那时已经 Destroy（框 / 料 / 工全丢）。
                 if (DSConstructionDelivery.RemoveExistingFloorFirstIfNeeded(bp, map)) return;
 
+                CrossProxyMaterialLease.Release(this, false);
                 if (!TrySupplyFromCores(pawn, map, bp))
                 {
                     // 核心凑不齐 ⇒ 让路给原版搬运工（只放弃这一件，别动别的活）
@@ -787,9 +860,45 @@ namespace DigitalStorage.AI
                 return;
             }
 
-            // ---- 阶段 2：框 → 建完（照抄 JobDriver_ConstructFinishFrame.cs:44-80 的算式）----
+            // ---- 阶段 2：框 → 补齐缺料并建完（照抄 JobDriver_ConstructFinishFrame.cs:44-80 的算式）----
             Frame f = FrameTarget;
             if (f == null || f.Destroyed) return;
+
+            if (!f.IsCompleted())
+            {
+                CrossProxyMaterialLease.Release(this, false);
+                ThingOwner dest = ThingOwnerUtility.TryGetInnerInteractableThingOwner(f);
+                List<ThingDefCountClass> costList = f.TotalMaterialCost();
+                if (dest != null && costList != null)
+                {
+                    for (int i = 0; i < costList.Count; i++)
+                    {
+                        ThingDefCountClass c = costList[i];
+                        if (c == null || c.thingDef == null || c.count <= 0) continue;
+                        int needed;
+                        try
+                        {
+                            IHaulEnroute enroute = f as IHaulEnroute;
+                            needed = enroute != null
+                                ? EnrouteUtility.GetSpaceRemainingWithEnroute(enroute, c.thingDef, null)
+                                : f.ThingCountNeeded(c.thingDef);
+                        }
+                        catch
+                        {
+                            needed = f.ThingCountNeeded(c.thingDef);
+                        }
+                        if (needed > 0)
+                        {
+                            DigitalCoreMaterials.TransferFreeFromCores(map, c.thingDef, needed, dest, true);
+                        }
+                    }
+                }
+                if (!f.IsCompleted())
+                {
+                    Abort = true;
+                    return;
+                }
+            }
 
             float num = speedMult * 1.7f;                 // 原版是 ConstructionSpeed * 1.7
             if (f.Stuff != null)
@@ -911,50 +1020,190 @@ namespace DigitalStorage.AI
             if (created != null)
             {
                 target = created;   // 之后就是 Frame
+                // 蓝图→框原子迁移认领：防止认领泄漏以及多代理/多槽位重复建同一个 Frame
+                if (comp != null && !ReferenceEquals(created, bp))
+                {
+                    Map map = created.Map ?? bp.MapHeld;
+                    if (map != null)
+                    {
+                        DigitalWorkerClaims.Release(map, bp, comp);
+                        DigitalWorkerClaims.TryClaim(map, created, comp);
+                    }
+                }
             }
             return true;
         }
 
         private static int CountInCores(Map map, ThingDef def)
         {
+            return DigitalCoreMaterials.FreeCoreCountOf(map, def, true);
+        }
+
+        private static void TransferFromCores(Map map, ThingDef def, int count, ThingOwner dest)
+        {
+            DigitalCoreMaterials.TransferFreeFromCores(map, def, count, dest, true);
+        }
+    }
+
+    /// <summary>
+    /// 数字工人共用的核心可用材料 O(1) 索引查询、转移与消耗工具（跨图 + 尊重 <see cref="CraftIngredientClaims"/> 与禁止标记）。
+    /// </summary>
+    internal static class DigitalCoreMaterials
+    {
+        [ThreadStatic]
+        private static List<Building_StorageCore> tmpCores;
+
+        public static int FreeCoreCountOf(Map map, ThingDef def, bool includeRemote, object leaseOwner = null)
+        {
+            if (map == null || def == null) return 0;
+            if (tmpCores == null) tmpCores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(map, includeRemote, tmpCores);
             int total = 0;
-            List<IHaulSource> cores = HaulSourceContents.CoreSources(map);
-            for (int i = 0; i < cores.Count; i++)
+            for (int i = 0; i < tmpCores.Count; i++)
             {
-                ThingOwner owner = cores[i].GetDirectlyHeldThings();
-                if (owner == null) continue;
-                for (int j = 0; j < owner.Count; j++)
+                Building_StorageCore core = tmpCores[i];
+                if (core.Map == map && core.IsForbidden(Faction.OfPlayer)) continue;
+                total += CoreInventoryIndex.CountFreeInCore(core, def, null);
+            }
+            tmpCores.Clear();
+            int navReserved = CrossProxyMaterialLease.ReservedCount(map, def);
+            if (navReserved > 0)
+            {
+                int ownLease = leaseOwner != null ? CrossProxyMaterialLease.OwnedBy(leaseOwner, map, def) : 0;
+                int otherReserved = navReserved - ownLease;
+                if (otherReserved > 0)
                 {
-                    Thing t = owner[j];
-                    if (t != null && !t.Destroyed && t.def == def) total += t.stackCount;
+                    total = Math.Max(0, total - otherReserved);
                 }
             }
             return total;
         }
 
-        private static void TransferFromCores(Map map, ThingDef def, int count, ThingOwner dest)
+        public static bool HasFreeMaterialsInCores(Map map, List<ThingDefCountClass> costList, bool includeRemote, object leaseOwner = null)
         {
-            int left = count;
-            List<IHaulSource> cores = HaulSourceContents.CoreSources(map);
-            for (int i = 0; i < cores.Count && left > 0; i++)
+            if (costList == null || costList.Count == 0) return true;
+            if (costList.Count == 1)
             {
-                ThingOwner owner = cores[i].GetDirectlyHeldThings();
-                if (owner == null) continue;
-                for (int j = owner.Count - 1; j >= 0 && left > 0; j--)
+                ThingDefCountClass c0 = costList[0];
+                if (c0 == null || c0.thingDef == null || c0.count <= 0) return true;
+                return FreeCoreCountOf(map, c0.thingDef, includeRemote, leaseOwner) >= c0.count;
+            }
+
+            Dictionary<ThingDef, int> needed = new Dictionary<ThingDef, int>(costList.Count);
+            for (int i = 0; i < costList.Count; i++)
+            {
+                ThingDefCountClass c = costList[i];
+                if (c == null || c.thingDef == null || c.count <= 0) continue;
+                int cur;
+                needed.TryGetValue(c.thingDef, out cur);
+                needed[c.thingDef] = cur + c.count;
+            }
+            foreach (KeyValuePair<ThingDef, int> kv in needed)
+            {
+                if (FreeCoreCountOf(map, kv.Key, includeRemote, leaseOwner) < kv.Value) return false;
+            }
+            return true;
+        }
+
+        public static bool HasFreeMaterialsForFrame(Map map, Frame frame, bool includeRemote, object leaseOwner = null)
+        {
+            if (map == null || frame == null || frame.Destroyed) return false;
+            List<ThingDefCountClass> costList = frame.TotalMaterialCost();
+            if (costList == null || costList.Count == 0) return true;
+            for (int i = 0; i < costList.Count; i++)
+            {
+                ThingDefCountClass c = costList[i];
+                if (c == null || c.thingDef == null || c.count <= 0) continue;
+                int missing = frame.ThingCountNeeded(c.thingDef);
+                if (missing > 0 && FreeCoreCountOf(map, c.thingDef, includeRemote, leaseOwner) < missing) return false;
+            }
+            return true;
+        }
+
+        public static void TransferFreeFromCores(Map map, ThingDef def, int count, ThingOwner dest, bool includeRemote)
+        {
+            if (map == null || def == null || count <= 0 || dest == null) return;
+            int remaining = count;
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(4);
+            UniversalStorageCore.CollectEnabledCores(map, includeRemote, cores);
+
+            for (int i = 0; i < cores.Count && remaining > 0; i++)
+            {
+                Building_StorageCore core = cores[i];
+                if (core.Map == map && core.IsForbidden(Faction.OfPlayer)) continue;
+                ThingOwner held = core.GetDirectlyHeldThings();
+                if (held == null) continue;
+
+                List<Thing> indexed = CoreInventoryIndex.GetStacksOfDef(core, def);
+                if (indexed.Count == 0) continue;
+
+                List<Thing> snapshot = new List<Thing>(indexed);
+                for (int j = snapshot.Count - 1; j >= 0 && remaining > 0; j--)
                 {
-                    Thing t = owner[j];
-                    if (t == null || t.Destroyed || t.def != def) continue;
+                    Thing t = snapshot[j];
+                    if (t == null || t.Destroyed || t.holdingOwner != held || t.stackCount <= 0 || t.IsForbidden(Faction.OfPlayer))
+                    {
+                        continue;
+                    }
+                    int free = UniversalStorageCore.GetAvailableStackCount(t);
+                    if (free <= 0) continue;
+                    int toTake = Math.Min(remaining, free);
                     int before = t.stackCount;
-                    owner.TryTransferToContainer(t, dest, Mathf.Min(left, before), true);
-                    // ⚠️ 不能信 `TryTransferToContainer` 的返回值：原版在"整堆并进目标已有堆"时
-                    // 走合并分支、`thing.stackCount` 不变 ⇒ 返回 0（`Verse\ThingOwner.cs:750-767`）。
-                    // 4.0 之前就因此少减 `left`，虚拟工实际搬得比需求多。这里按转移前后的真实数量记账。
-                    int moved;
-                    if (t.Destroyed || t.holdingOwner != owner) moved = before;   // 整堆转走 / 被并掉
-                    else moved = before - t.stackCount;
-                    if (moved > 0) left -= moved;
+                    held.TryTransferToContainer(t, dest, toTake, true);
+                    int moved = (t.Destroyed || t.holdingOwner != held) ? before : (before - t.stackCount);
+                    if (moved > 0) remaining -= moved;
                 }
             }
+        }
+
+        public static bool TryConsumeFreeFromCores(Map map, ThingDef def, int count, bool includeRemote)
+        {
+            if (map == null || def == null || count <= 0) return false;
+            if (FreeCoreCountOf(map, def, includeRemote) < count) return false;
+
+            int remaining = count;
+            List<Building_StorageCore> cores = new List<Building_StorageCore>(4);
+            UniversalStorageCore.CollectEnabledCores(map, includeRemote, cores);
+
+            for (int i = 0; i < cores.Count && remaining > 0; i++)
+            {
+                Building_StorageCore core = cores[i];
+                if (core.Map == map && core.IsForbidden(Faction.OfPlayer)) continue;
+                ThingOwner held = core.GetDirectlyHeldThings();
+                if (held == null) continue;
+
+                List<Thing> indexed = CoreInventoryIndex.GetStacksOfDef(core, def);
+                if (indexed.Count == 0) continue;
+
+                List<Thing> snapshot = new List<Thing>(indexed);
+                for (int j = snapshot.Count - 1; j >= 0 && remaining > 0; j--)
+                {
+                    Thing t = snapshot[j];
+                    if (t == null || t.Destroyed || t.holdingOwner != held || t.stackCount <= 0 || t.IsForbidden(Faction.OfPlayer))
+                    {
+                        continue;
+                    }
+                    int free = UniversalStorageCore.GetAvailableStackCount(t);
+                    if (free <= 0) continue;
+                    int take = Math.Min(remaining, free);
+                    if (take >= t.stackCount)
+                    {
+                        held.Remove(t);
+                        t.Destroy(DestroyMode.Vanish);
+                        remaining -= take;
+                    }
+                    else
+                    {
+                        Thing split = t.SplitOff(take);
+                        if (split != null)
+                        {
+                            split.Destroy(DestroyMode.Vanish);
+                            remaining -= take;
+                        }
+                    }
+                }
+            }
+            return remaining <= 0;
         }
     }
 
@@ -988,112 +1237,11 @@ namespace DigitalStorage.AI
 
         public override IEnumerable<Thing> CandidateSet(Map map, Pawn pawn, WorkGiver_Scanner scanner)
         {
-            // ⚠️ **不能**用 `map.listerThings.ThingsInGroup(ThingRequestGroup.Filth)` ——
-            // `ThingListGroupHelper`（ListerThings 的注册判据）里**没有 Filth 这一组**，
-            // 那个列表**永远是空的**（实测：清洁代理解析不到任何污物、一件活都不干）。
-            // 原版 WorkGiver_CleanFilth 走的是专用 lister `Map.listerFilthInHomeArea`（只含家区），
-            // 而我们拍板"放宽 Home 区"，所以这里退到 AllThings 过滤（全图污物）。
-            //
-            // ⚠️ 但**不能在这里当场扫全图**：几十万 item 的全图扫描是一次 3~15ms 的尖峰，
-            // 而 CandidateSet 一次扫描里最多被调 60 次（AddsPerScan）⇒ 实测 DS-scan 40~59ms/帧。
-            // 现在改成"分帧快照"：由 SliceTick 每 tick 按索引推进一小片，这里只返回当前快照。
-            FilthSnapshot snap = SnapshotFor(map);
-            return snap == null ? (IEnumerable<Thing>)null : snap.Current;
-        }
-
-        public override void SliceTick(Map map, Pawn pawn, WorkGiver_Scanner scanner)
-        {
-            FilthSnapshot snap = SnapshotFor(map);
-            if (snap != null) snap.Advance(map);
-        }
-
-        private static FilthSnapshot SnapshotFor(Map map)
-        {
-            if (map == null) return null;
-            FilthSnapshot snap;
-            if (snapshots.TryGetValue(map, out snap)) return snap;
-            PruneSnapshots();
-            snap = new FilthSnapshot();
-            snapshots[map] = snap;
-            return snap;
-        }
-
-        /// <summary>图被销毁后丢掉快照，别让静态表无限涨。</summary>
-        private static void PruneSnapshots()
-        {
-            if (snapshots.Count < 8) return;
-            List<Map> dead = null;
-            foreach (KeyValuePair<Map, FilthSnapshot> kv in snapshots)
-            {
-                if (kv.Key != null && Find.Maps != null && Find.Maps.Contains(kv.Key)) continue;
-                if (dead == null) dead = new List<Map>();
-                dead.Add(kv.Key);
-            }
-            if (dead == null) return;
-            for (int i = 0; i < dead.Count; i++) snapshots.Remove(dead[i]);
-        }
-
-        /// <summary>每 tick 最多走多少个 AllThings 条目（分帧片大小）。</summary>
-        private const int SlicePerTick = 3000;
-
-        private static readonly Dictionary<Map, FilthSnapshot> snapshots = new Dictionary<Map, FilthSnapshot>();
-
-        /// <summary>
-        /// 全图污物快照（<b>双缓冲 + 按索引分帧推进</b>）。
-        ///
-        /// <list type="bullet">
-        /// <item><b>按索引而不是枚举器</b>：切片要跨 tick，而 <c>AllThings</c> 会被其它 agent
-        /// （原版搬运工、我们自己的完成逻辑）增删 —— 跨 tick 持有枚举器必抛
-        /// <c>InvalidOperationException</c>。索引遍历对增删安全（至多漏看/重看一格）。</item>
-        /// <item><b>双缓冲</b>：新一轮先进 <c>pending</c>，走完才与 <c>current</c> 互换
-        /// ⇒ 任何一帧都有可用的（略旧的）候选集，不会出现"重建期间一件活都找不到"。</item>
-        /// <item>一 tick 只推进一片（<see cref="SlicePerTick"/>）：几十万 item ≈ 每 tick 0.05ms，
-        /// 一轮约 1 秒走完，旧快照最久也就是这个年龄。</item>
-        /// </list>
-        /// </summary>
-        private sealed class FilthSnapshot
-        {
-            private List<Thing> current = new List<Thing>();
-            private List<Thing> pending = new List<Thing>();
-            private int cursor;
-            private int lastSliceTick = int.MinValue;
-
-            public List<Thing> Current
-            {
-                get { return current; }
-            }
-
-            public void Advance(Map map)
-            {
-                int now = GenTicks.TicksGame;
-                if (now == lastSliceTick) return;      // 一 tick 只推一片（被调 60 次也一样）
-                lastSliceTick = now;
-
-                List<Thing> all = map.listerThings.AllThings;
-                if (all == null) return;
-
-                long t0 = Performance.DevDrawProfiler.Stamp();
-                int seen = 0;
-                while (cursor < all.Count && seen < SlicePerTick)
-                {
-                    Thing t = all[cursor];
-                    cursor++;
-                    seen++;
-                    if (t is Filth) pending.Add(t);
-                }
-                Performance.DevDrawProfiler.Mark("ScanSet", t0);
-                Performance.DevDrawProfiler.Bump("清切片", seen);
-
-                if (cursor >= all.Count)
-                {
-                    List<Thing> tmp = current;
-                    current = pending;
-                    pending = tmp;
-                    pending.Clear();
-                    cursor = 0;
-                    Performance.DevDrawProfiler.Bump("清池换", 1);
-                }
-            }
+            // P1-#6: 直接使用原版 O(1) ThingRequestGroup.Filth 列表（覆盖全图所有污物），
+            // 不再每 tick 切片扫描 AllThings。
+            return (map != null && map.listerThings != null)
+                ? map.listerThings.ThingsInGroup(ThingRequestGroup.Filth)
+                : null;
         }
 
         public override DigitalTask MakeTask(Thing t, CompDigitalWorker comp)
@@ -1270,11 +1418,14 @@ namespace DigitalStorage.AI
             if (p == null || p.Destroyed) return;
 
             // 原版 JobDriver_PlantWork.WorkDonePerTick = PlantWorkSpeed * Lerp(3.3, 1, Growth)
-            // 这里把 PlantWorkSpeed 换成建筑倍率（速度只认倍率），Growth 那一项照抄。
-            workDone += DigitalPlantWork.WorkPerTick(speedMult, p);
-            StrikeCount++;
-
-            if (workDone < p.def.plant.harvestWork) return;
+            // 等待完成预算时不再继续累加 workDone 和 StrikeCount
+            float needed = p.def.plant.harvestWork;
+            if (workDone < needed)
+            {
+                workDone += DigitalPlantWork.WorkPerTick(speedMult, p);
+                StrikeCount++;
+                if (workDone < needed) return;
+            }
             if (!DigitalWorkBudget.AllowCompletion()) return;   // 超预算：下一 tick 再收
 
             DigitalPlantWork.Harvest(pawn, p, asHarvest);

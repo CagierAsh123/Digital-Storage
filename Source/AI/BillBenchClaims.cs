@@ -22,78 +22,33 @@ namespace DigitalStorage.AI
     /// </summary>
     internal static class BillBenchClaims
     {
-        private static readonly Dictionary<Map, Dictionary<Thing, CompBillAutomation>> claims =
-            new Dictionary<Map, Dictionary<Thing, CompBillAutomation>>();
-
-        private static Dictionary<Thing, CompBillAutomation> For(Map map)
-        {
-            Dictionary<Thing, CompBillAutomation> d;
-            if (!claims.TryGetValue(map, out d))
-            {
-                d = new Dictionary<Thing, CompBillAutomation>();
-                claims[map] = d;
-            }
-            return d;
-        }
-
-        /// <summary>这台工作台现在归谁（没人认领返回 null）。</summary>
+        /// <summary>这台工作台现在归谁（没人认领返回 null）。由 <see cref="CraftPVScheduler"/> 统一托管。</summary>
         public static CompBillAutomation OwnerOf(Map map, Thing bench)
         {
-            if (map == null || bench == null) return null;
-            Dictionary<Thing, CompBillAutomation> d;
-            if (!claims.TryGetValue(map, out d)) return null;
-            CompBillAutomation owner;
-            return d.TryGetValue(bench, out owner) ? owner : null;
+            return CraftPVScheduler.BenchOwnerOf(map, bench);
         }
 
         /// <summary>认领（已被别人占了则返回 false）。</summary>
         public static bool TryClaim(Map map, Thing bench, CompBillAutomation me)
         {
-            if (map == null || bench == null || me == null) return false;
-            Dictionary<Thing, CompBillAutomation> d = For(map);
-            CompBillAutomation owner;
-            if (d.TryGetValue(bench, out owner) && owner != null && owner != me) return false;
-            d[bench] = me;
-            return true;
+            return CraftPVScheduler.TryPBench(map, bench, me, null, false);
         }
 
         public static void Release(Map map, Thing bench, CompBillAutomation me)
         {
-            if (map == null || bench == null) return;
-            Dictionary<Thing, CompBillAutomation> d;
-            if (!claims.TryGetValue(map, out d)) return;
-            CompBillAutomation owner;
-            if (d.TryGetValue(bench, out owner) && owner == me) d.Remove(bench);
-            if (d.Count == 0) claims.Remove(map);
+            CraftPVScheduler.VBench(map, bench, me, null, true);
         }
 
         /// <summary>放手这个代理认领的全部工作台（断电/拆除/关掉时调）。</summary>
         public static void ReleaseAll(Map map, CompBillAutomation me)
         {
-            if (map == null || me == null) return;
-            Dictionary<Thing, CompBillAutomation> d;
-            if (!claims.TryGetValue(map, out d)) return;
-
-            tmp.Clear();
-            foreach (KeyValuePair<Thing, CompBillAutomation> kv in d)
-            {
-                if (kv.Value == me) tmp.Add(kv.Key);
-            }
-            for (int i = 0; i < tmp.Count; i++)
-            {
-                d.Remove(tmp[i]);
-            }
-            tmp.Clear();
-            if (d.Count == 0) claims.Remove(map);
+            CraftPVScheduler.ReleaseAllBenches(map, me);
         }
-
-        private static readonly List<Thing> tmp = new List<Thing>();
 
         /// <summary>清空整表（读档 / 换档；键是 <c>Map</c> 与 <c>Thing</c> 实例，读档后全是死引用）。</summary>
         public static void ClearAll()
         {
-            claims.Clear();
-            tmp.Clear();
+            CraftPVScheduler.ClearAll();
         }
     }
 }

@@ -66,6 +66,7 @@ namespace DigitalStorage.Services
             //（否则上一档的编号会命中新档里无关的东西）。四张表都是"运行时加速器"，
             // 清空只丢一点缓存，不影响任何已存状态。
             Components.CompAutoIngest.ClearSessionCaches();
+            Core.CoreTier.ResetCache();
             AI.BillBenchClaims.ClearAll();
             AI.CraftIngredientClaims.Clear();
 

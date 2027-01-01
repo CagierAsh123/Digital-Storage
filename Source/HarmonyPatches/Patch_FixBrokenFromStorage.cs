@@ -20,15 +20,13 @@ namespace DigitalStorage.HarmonyPatches
     {
         static void Postfix(Pawn pawn, ref Thing __result)
         {
-            if (__result != null || pawn?.Map == null) return;
+            if (__result != null || pawn?.Map == null || !UniversalStorageCore.CanPawnUseCore(pawn)) return;
 
-            // 修一次只需要 1 个工业零件（与原版 FindClosestComponent 同一个 def）。
+            // 纯只读查询：由 StartJob 延迟物化
             Thing best = HaulSourceContents.FindBestIncludingRemote(
-                pawn.Map, null, t => t.def == ThingDefOf.ComponentIndustrial);
-            if (best == null) return;
-
-            Thing taken = HaulSourceContents.ExtractToFeet(best, 1, pawn);
-            if (taken != null) __result = taken;
+                pawn.Map, null,
+                t => t.def == ThingDefOf.ComponentIndustrial && UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn));
+            if (best != null) __result = best;
         }
     }
 }

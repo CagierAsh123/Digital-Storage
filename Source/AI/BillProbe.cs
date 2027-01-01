@@ -24,6 +24,70 @@ namespace DigitalStorage.AI
     /// </summary>
     internal static class BillProbe
     {
+        [ThreadStatic]
+        internal static bool InBillProbe;
+
+        [ThreadStatic]
+        internal static CraftPlan CurrentPlan;
+
+        internal static void SyncBillFilterAndStyle(CraftPlan plan, Bill_Production bill)
+        {
+            if (plan == null || bill == null)
+            {
+                return;
+            }
+
+            RecipeDef recipe = plan.recipe;
+            ThingDef allowedStuff = plan.allowedStuff;
+            ThingStyleDef styleDef = plan.styleDef;
+
+            bill.style = styleDef;
+            bill.globalStyle = styleDef == null;
+
+            if (recipe == null || bill.ingredientFilter == null)
+            {
+                return;
+            }
+
+            if (recipe.defaultIngredientFilter != null)
+            {
+                bill.ingredientFilter.CopyAllowancesFrom(recipe.defaultIngredientFilter);
+            }
+
+            if (allowedStuff == null)
+            {
+                return;
+            }
+
+            // Only restrict the non-fixed ingredient slot(s) that accept allowedStuff,
+            // leaving any other non-fixed ingredient slots intact.
+            bool matchedAnySlot = false;
+            if (recipe.ingredients != null)
+            {
+                for (int i = 0; i < recipe.ingredients.Count; i++)
+                {
+                    IngredientCount ing = recipe.ingredients[i];
+                    if (ing == null || ing.IsFixedIngredient || ing.filter == null || !ing.filter.Allows(allowedStuff))
+                    {
+                        continue;
+                    }
+                    matchedAnySlot = true;
+                    foreach (ThingDef candidate in ing.filter.AllowedThingDefs)
+                    {
+                        if (candidate != null && candidate != allowedStuff)
+                        {
+                            bill.ingredientFilter.SetAllow(candidate, false);
+                        }
+                    }
+                }
+            }
+
+            if (matchedAnySlot)
+            {
+                bill.ingredientFilter.SetAllow(allowedStuff, true);
+            }
+        }
+
         /// <summary>取活失败（站位/资质/条件不满足）后的重试间隔。</summary>
         internal const int RetryTicks = 30;
 
@@ -115,12 +179,39 @@ namespace DigitalStorage.AI
         private static bool AnyGiverClaimsBench(List<WorkGiverDef> defs, ThingDef benchDef)
         {
             if (defs == null || benchDef == null) return false;
+            bool claimed = false;
             for (int i = 0; i < defs.Count; i++)
             {
                 WorkGiverDef d = defs[i];
-                if (d != null && d.fixedBillGiverDefs != null && d.fixedBillGiverDefs.Contains(benchDef)) return true;
+                if (d != null && d.fixedBillGiverDefs != null && d.fixedBillGiverDefs.Contains(benchDef))
+                {
+                    claimed = true;
+                    break;
+                }
             }
-            return false;
+            if (!claimed) return false;
+
+            if (InBillProbe && DigitalStorage.Settings.DigitalStorageSettings.craftAnyBench && CurrentPlan != null)
+            {
+                RecipeDef recipe = CurrentPlan.recipe;
+                WorkTypeDef reqWorkType = (recipe != null) ? recipe.requiredGiverWorkType : null;
+                if (reqWorkType != null)
+                {
+                    // If an omni/multi-worktype bench is claimed by a WorkGiver of a DIFFERENT workType,
+                    // relaxing the whitelist allows the matching workType's DoBill giver to run this recipe.
+                    for (int i = 0; i < defs.Count; i++)
+                    {
+                        WorkGiverDef wg = defs[i];
+                        if (wg != null && wg.workType == reqWorkType && wg.fixedBillGiverDefs != null && wg.fixedBillGiverDefs.Contains(benchDef))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -141,6 +232,25 @@ namespace DigitalStorage.AI
         }
 
         private static bool TryAcquireInternal(CompBillAutomation comp, CraftPlan plan, CraftLine line, Map map, Pawn w, int now)
+        {
+            InBillProbe = true;
+            CurrentPlan = plan;
+            try
+            {
+                if (plan != null && line != null)
+                {
+                    SyncBillFilterAndStyle(plan, line.Bill);
+                }
+                return TryAcquireCore(comp, plan, line, map, w, now);
+            }
+            finally
+            {
+                InBillProbe = false;
+                CurrentPlan = null;
+            }
+        }
+
+        private static bool TryAcquireCore(CompBillAutomation comp, CraftPlan plan, CraftLine line, Map map, Pawn w, int now)
         {
             line.ClearWork();
             line.BlockKey = "DS_BA_NoBill";
@@ -285,7 +395,7 @@ namespace DigitalStorage.AI
                 {
                     line.BaseRate = ComputeBaseRate(plan.recipe, bench, w);
                     line.AllowedStuff = plan.allowedStuff;
-                    ApplyMaterial(line, plan);                      // ★ 限定材料：换进台子前把筛选器收紧
+                    // Material filter & style were already synced cleanly via SyncBillFilterAndStyle before JobOnThing ran.
                     line.StuffDef = UftStuffDef(plan.recipe, things);
                     line.WorkAmount = WorkAmountFor(plan.recipe, line.Bill, things, got, line.StuffDef);
                     line.WorkLeft = line.WorkAmount;
@@ -542,7 +652,16 @@ namespace DigitalStorage.AI
 
             List<LocalTargetInfo> q = job.targetQueueB;
             int n = (q == null) ? 0 : q.Count;
-            if (n == 0) return false;
+            if (n == 0)
+            {
+                RecipeDef recipe = (job.bill != null) ? job.bill.recipe : null;
+                if (recipe != null && (recipe.ingredients == null || recipe.ingredients.Count == 0))
+                {
+                    // 零原料配方（如矿井 / 采石场类工作台）：无需从核心扣料，直接放行
+                    return true;
+                }
+                return false;
+            }
 
             // ① 抄原版这一轮的账：每项 = (def, 需要几件, 它挑中的那一堆)。
             //    def 与件数**照抄原版**（营养换算/混料/取整全在后面算好了），只把"从哪堆拿"换掉。
@@ -555,7 +674,10 @@ namespace DigitalStorage.AI
                 if (t == null || t.Destroyed) return false;
 
                 Building_StorageCore core = t.ParentHolder as Building_StorageCore;
-                if (core == null || core.Map != map) return false;   // 地上的 / 别的图的 / 书架衣架里的
+                if (core == null || !core.IsUsableNow || !core.HaulSourceEnabled || !UniversalStorageCore.IsCoreOwnedByPlayer(core))
+                {
+                    return false;   // 地上的 / 书架衣架里的 / 不可用或非玩家核心
+                }
 
                 int need = (job.countQueue != null && i < job.countQueue.Count)
                     ? job.countQueue[i]
@@ -567,52 +689,15 @@ namespace DigitalStorage.AI
                 preferred[i] = t;
             }
 
-            // ② 本图核心存货池，按 def 分组（大堆优先：少一次两堆拼）。
-            //    这是"补料"的候选面 —— 原版挑中的那堆被别人认领掉时，从同 def 的别的堆拿。
-            List<Thing> pool = new List<Thing>();
-            HaulSourceContents.CollectDirect(map, pool);
-            Dictionary<ThingDef, List<Thing>> byDef = new Dictionary<ThingDef, List<Thing>>();
-            for (int i = 0; i < pool.Count; i++)
-            {
-                Thing t = pool[i];
-                if (t == null || t.Destroyed || t.def == null || t.stackCount <= 0) continue;
-
-                List<Thing> list;
-                if (!byDef.TryGetValue(t.def, out list))
-                {
-                    list = new List<Thing>();
-                    byDef[t.def] = list;
-                }
-                list.Add(t);
-            }
-            foreach (KeyValuePair<ThingDef, List<Thing>> kv in byDef)
-            {
-                kv.Value.Sort((a, b) => b.stackCount.CompareTo(a.stackCount));
-            }
-
-            // ③ 按量认领 + 跨堆补料。
-            //
-            // B1（审计 2026-10-17，对应第三方补丁 FIX-13）：**原料认领**。
-            //
-            // 不认领的后果（三份独立审计同时命中）：几条线对同一堆料各记一份账，
-            // 谁先做完谁扣料 ⇒ 其余线下一 tick <c>StillValid</c> 数量对不上 ⇒ 整轮作废
-            // ⇒ 并行塌缩成串行（台子越多越明显）。
-            //
-            // 用"认领"而非 ReservationManager：预约要 (thing, pawn)，而代理只有一个共享的
-            // 资质载体 pawn，同一 pawn 再预约同一堆会被原版拒 ⇒ 还是塌缩（详见 CraftIngredientClaims）。
-            //
-            // ★ 2026-10-23（实机 V-B0-5）：认领改成**按量**。原版选料器不区分代理的"两条线"
-            //   （共用假 pawn、不真预约），两条线必然同时挑中同一堆料；以前整堆互斥 ⇒ 第二条线
-            //   永远判「这批材料正被另一条产线占用」。现在只要这堆够分就能并行，
-            //   不够分则从同 def 的其它堆补齐（补不齐才算真缺料）。
+            // ② 直接按量认领 preferred，余量不足时再按 def 查 O(1) CoreInventoryIndex 跨堆补料，
+            //    避免每次开工都全核心拷贝并按全 def 建表排序。
             List<Thing> picked = new List<Thing>(n);
             List<int> nums = new List<int>(n);
             for (int i = 0; i < n; i++)
             {
                 bool blocked;
-                if (!Allocate(owner, defs[i], needs[i], preferred[i], byDef, picked, nums, out blocked))
+                if (!AllocateIndexed(owner, map, defs[i], needs[i], preferred[i], picked, nums, out blocked))
                 {
-                    // 拿不到：把本次已认领的全退掉，等下一轮（原版会给这一堆换成别的堆再试）
                     CraftIngredientClaims.Release(owner);
                     things = new Thing[0];
                     counts = new int[0];
@@ -626,18 +711,27 @@ namespace DigitalStorage.AI
             return things.Length > 0;
         }
 
-        /// <summary>
-        /// 给一项原料（<paramref name="def"/> 共 <paramref name="need"/> 件）在核心里落实实物。
-        /// <b>原版挑中的那堆优先</b>，余量不够就从同 def 的其它堆补（可跨多堆拆分 —— 结算侧
-        /// <c>BillCraftFunnel</c> 按 <c>SplitOff</c> 切料，本来就支持"一堆只拿一部分"）。
-        ///
-        /// <para><paramref name="blocked"/> 为 true 表示失败原因里有"被别人认领"的成分，
-        /// 用来把 <c>DS_BA_Block_Claimed</c> 与 <c>DS_BA_NoCoreMaterial</c> 分开报。</para>
-        /// </summary>
-        private static bool Allocate(CraftLine owner, ThingDef def, int need, Thing preferred,
-            Dictionary<ThingDef, List<Thing>> byDef, List<Thing> picked, List<int> nums, out bool blocked)
+        [ThreadStatic]
+        private static List<Thing> tmpFallbackStacks;
+        [ThreadStatic]
+        private static List<Building_StorageCore> tmpAllocCores;
+
+        private static bool AllocateIndexed(CraftLine owner, Map map, ThingDef def, int need, Thing preferred,
+            List<Thing> picked, List<int> nums, out bool blocked)
         {
             blocked = false;
+
+            // P2-2: CSMA/CA NAV —— 尊重同图建造/超凡代理当前持有的材料租约，按全局可用核心库存评估余量
+            int navReserved = CrossProxyMaterialLease.ReservedCount(map, def);
+            if (navReserved > 0)
+            {
+                int totalFreeGlobal = CoreInventoryIndex.CountFreeGlobal(map, def);
+                if (totalFreeGlobal - navReserved < need)
+                {
+                    if (totalFreeGlobal >= need) blocked = true;
+                    return false;
+                }
+            }
 
             if (preferred != null && def != null && preferred.def == def && !preferred.Destroyed)
             {
@@ -654,27 +748,72 @@ namespace DigitalStorage.AI
             }
             if (need <= 0) return true;
 
-            List<Thing> list;
-            if (def == null || !byDef.TryGetValue(def, out list)) return false;
-
-            for (int i = 0; i < list.Count && need > 0; i++)
+            if (def == null)
             {
-                Thing t = list[i];
-                if (t == null || t.Destroyed || ReferenceEquals(t, preferred)) continue;
+                if (CraftIngredientClaims.HasOtherOwner(preferred, owner)) blocked = true;
+                return false;
+            }
 
-                int free = CraftIngredientClaims.FreeAmountOf(t);
-                if (free <= 0)
+            if (tmpAllocCores == null) tmpAllocCores = new List<Building_StorageCore>(8);
+            UniversalStorageCore.CollectEnabledCores(map, true, tmpAllocCores);
+            if (tmpAllocCores.Count == 0)
+            {
+                if (CraftIngredientClaims.HasOtherOwner(preferred, owner)) blocked = true;
+                return false;
+            }
+
+            if (tmpFallbackStacks == null) tmpFallbackStacks = new List<Thing>(16);
+            tmpFallbackStacks.Clear();
+            try
+            {
+                // 本图核心优先，本图凑不齐再从跨图核心补齐
+                for (int pass = 0; pass < 2 && need > 0; pass++)
                 {
-                    if (CraftIngredientClaims.ClaimedTotal(t) > 0) blocked = true;
-                    continue;
+                    bool wantLocal = pass == 0;
+                    tmpFallbackStacks.Clear();
+                    for (int s = 0; s < tmpAllocCores.Count; s++)
+                    {
+                        Building_StorageCore core = tmpAllocCores[s];
+                        if ((core.Map == map) != wantLocal) continue;
+                        List<Thing> stacks = CoreInventoryIndex.GetStacksOfDef(core, def);
+                        for (int i = 0; i < stacks.Count; i++)
+                        {
+                            Thing t = stacks[i];
+                            if (t != null && !t.Destroyed && t.stackCount > 0 && !ReferenceEquals(t, preferred) && t.ParentHolder == core)
+                            {
+                                tmpFallbackStacks.Add(t);
+                            }
+                        }
+                    }
+
+                    if (tmpFallbackStacks.Count > 1)
+                    {
+                        tmpFallbackStacks.Sort(delegate(Thing a, Thing b) { return b.stackCount.CompareTo(a.stackCount); });
+                    }
+
+                    for (int i = 0; i < tmpFallbackStacks.Count && need > 0; i++)
+                    {
+                        Thing t = tmpFallbackStacks[i];
+                        int free = CraftIngredientClaims.FreeAmountOf(t);
+                        if (free <= 0)
+                        {
+                            if (CraftIngredientClaims.ClaimedTotal(t) > 0) blocked = true;
+                            continue;
+                        }
+
+                        int take = (free < need) ? free : need;
+                        if (!CraftIngredientClaims.TryClaim(t, owner, take)) continue;
+
+                        picked.Add(t);
+                        nums.Add(take);
+                        need -= take;
+                    }
                 }
-
-                int take = (free < need) ? free : need;
-                if (!CraftIngredientClaims.TryClaim(t, owner, take)) continue;   // 账对不上就换下一堆
-
-                picked.Add(t);
-                nums.Add(take);
-                need -= take;
+            }
+            finally
+            {
+                tmpFallbackStacks.Clear();
+                tmpAllocCores.Clear();
             }
 
             if (need > 0 && CraftIngredientClaims.HasOtherOwner(preferred, owner)) blocked = true;

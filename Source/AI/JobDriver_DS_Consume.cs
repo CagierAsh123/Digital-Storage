@@ -45,37 +45,32 @@ namespace DigitalStorage.AI
         public override bool TryMakePreToilReservations(bool errorOnFailed)
         {
             Thing target = TargetThing;
-            if (target == null || target.Destroyed) return true;   // 交给 FailOn / WithdrawToCarry 判
+            if (target == null || target.Destroyed) return false;
 
-            // 【跨图】原版 ReservationManager.CanReserve 有一条硬闸门：
-            //   target.Thing.SpawnedOrAnyParentSpawned && target.Thing.MapHeld != map ⇒ false
-            // a 图核心里的东西 MapHeld 就是 a 图，b 图的预订管理器**永远订不到**它。
-            // 跨图这条路本来也不需要它：取料 toil 会在同一次 initAction 里就把东西挪到手上。
-            if (target.MapHeld != pawn.Map) return true;
-
-            // 预订那件具体的东西（未 Spawned 也没问题 —— Thing.MapHeld 由容器的
-            // ParentHolder => Map 数据修复保证非 null）。这样两个 pawn 不会抢同一份。
-            // errorOnFailed:false —— 抢不到也不硬失败。
-            pawn.Reserve(target, job, 1, -1, null, false);
-            return true;
+            if (target.MapHeld == pawn.Map)
+            {
+                return pawn.Reserve(target, job, 1, -1, null, errorOnFailed);
+            }
+            return !(target.MapHeld != null
+                && target.MapHeld.reservationManager != null
+                && target.MapHeld.reservationManager.IsReservedByAnyoneOf(target, Faction.OfPlayer));
         }
 
         protected override IEnumerable<Toil> MakeNewToils()
         {
-            // ★ 作业结束/被打断时，手上剩余的消耗品会被原版丢在脚下
-            //   （`Verse.AI\Pawn_JobTracker.cs:510-517`，不置禁止、不打标记）⇒ 自动收纳
-            //   15 tick 一轮就把它吸回核心 ⇒ 还是饿/该用药，再派一趟 ⇒ "取—吸"循环。
-            //   丢之前先盖戳。`JobDriver.Cleanup` 在 1.6 里**不是 virtual**（`Verse.AI\JobDriver.cs:274`），
-            //   只能挂 `AddFinishAction`（它在 Cleanup 内部第 276-280 行执行，早于第 516 行的落地）。
             AddFinishAction(_ => MarkCarriedForAutoIngest());
 
-            // 容器被拆/断电，或那件东西没了 → 放弃（原版 JobGiver 会重试）
+            // 仅当消耗品仍留在目标核心内时才因核心断电/消失失败；拿到手上就餐期间不再受核心供电影响
             this.FailOn(() =>
             {
-                Building_StorageCore core = TargetCore;
-                if (core != null && (!core.Spawned || !core.Powered)) return true;
                 Thing t = TargetThing;
-                return t == null || t.Destroyed;
+                if (t == null || t.Destroyed) return true;
+                Building_StorageCore core = TargetCore;
+                if (core != null && ReferenceEquals(t.ParentHolder, core) && (!core.Spawned || !core.Powered))
+                {
+                    return true;
+                }
+                return false;
             });
 
             // 放下手上异物 → 取料 → 走到 chair/spot → 找桌子 → 嚼 → 吞

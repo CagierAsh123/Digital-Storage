@@ -65,11 +65,28 @@ namespace DigitalStorage.AI
 
         private static FieldInfo FieldFor(Type t)
         {
+            if (t == null) return null;
             FieldInfo f;
             if (fieldCache.TryGetValue(t, out f)) return f;
 
             f = AccessTools.Field(t, "billStack");
             if (f != null && !typeof(BillStack).IsAssignableFrom(f.FieldType)) f = null;
+            if (f == null)
+            {
+                const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+                for (Type cur = t; cur != null && cur != typeof(object) && f == null; cur = cur.BaseType)
+                {
+                    FieldInfo[] fields = cur.GetFields(Flags);
+                    for (int i = 0; i < fields.Length; i++)
+                    {
+                        if (typeof(BillStack).IsAssignableFrom(fields[i].FieldType))
+                        {
+                            f = fields[i];
+                            break;
+                        }
+                    }
+                }
+            }
             fieldCache[t] = f;
             return f;
         }

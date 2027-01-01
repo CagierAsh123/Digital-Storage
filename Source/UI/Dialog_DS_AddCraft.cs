@@ -33,6 +33,7 @@ private readonly CompBillAutomation comp;
             this.closeOnClickedOutside = true;
             this.absorbInputAroundWindow = true;
             this.onlyOneOfTypeAllowed = true;
+            if (comp != null) comp.TriggerImmediateRescan();
         }
 
         public override Vector2 InitialSize

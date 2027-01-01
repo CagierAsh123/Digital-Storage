@@ -146,35 +146,39 @@ namespace DigitalStorage.Components
         // 多交互格（原版 1.6 的多交互格基建只做了「列出」这一半）
         // ===================================================================
 
-        /// <summary>交互格候选缓冲（主线程独占，避免每次问都分配）。</summary>
-        private static readonly List<IntVec3> tmpInteractionCells = new List<IntVec3>(24);
+        private const int InteractionCellRefreshTicks = 60;
+
+        /// <summary>按实例缓存外圈可站立交互格（60 tick 刷新，免去每帧重扫与 List 分配）。</summary>
+        private Map cachedInteractionMap;
+        private IntVec3 cachedInteractionPos = IntVec3.Invalid;
+        private int cachedInteractionTick = -1;
+        private readonly List<IntVec3> cachedInteractionCells = new List<IntVec3>(24);
 
         /// <summary>轮转起点：让排队的小人各自拿到不同的一格。</summary>
         private int interactionCellCursor;
 
-        /// <summary>
-        /// 3×3 外圈里**站得下**的所有格子（最多 16 格）。
-        ///
-        /// <para><b>为什么不用 <c>ThingDef.multipleInteractionCellOffsets</c></b>：那个字段只被
-        /// <c>ThingUtility.InteractionCellsWhenAt</c> 读（全仓唯一消费者是
-        /// <c>SchoolUtility</c> 找课桌的两侧），而**真正决定"小人走到哪一格"的是
-        /// <c>GenPath.ResolvePathMode</c>（<c>Verse.AI/GenPath.cs:14-22</c>）：
-        /// <code>
-        /// if (peMode == PathEndMode.InteractionCell) {
-        ///     peMode = PathEndMode.OnCell;
-        ///     return new TargetInfo(dest.Thing.InteractionCell, dest.Thing.Map);   // ← 单格
-        /// }
-        /// </code>
-        /// 所以光加 <c>multipleInteractionCellOffsets</c> 不会让任何人分散站位，
-        /// 必须重写实例属性 <c>InteractionCell</c>（原版先例：
-        /// <c>Building_Bed.InteractionCell</c>、<c>Pawn.InteractionCell</c>）。</para>
-        ///
-        /// <para><b>为什么可以放心改</b>：全仓 <c>.InteractionCells</c> 的实例调用只有
-        /// <c>SchoolUtility</c> 两处（对象是课桌）；<c>.InteractionCell</c> 的消费者里
-        /// 与本建筑相关的只有 <c>GenPath</c> 与 <c>ReservationManager:192-207</c> 那两条
-        /// 「交互格被预约了就订不到」的判定 —— 而后者对核心已经被
-        /// <see cref="HarmonyPatches.Patch_ReservationManager_CanReserve_SharedCore"/> 放开。</para>
-        /// </summary>
+        private CompPowerTrader cachedPowerComp;
+        private bool powerCompResolved;
+
+        private List<IntVec3> EnsureInteractionCells(Map map)
+        {
+            int now = Find.TickManager != null ? Find.TickManager.TicksGame : 0;
+            IntVec3 pos = Position;
+            if (cachedInteractionMap == map
+                && cachedInteractionPos == pos
+                && cachedInteractionTick >= 0
+                && now - cachedInteractionTick < InteractionCellRefreshTicks)
+            {
+                return cachedInteractionCells;
+            }
+
+            cachedInteractionMap = map;
+            cachedInteractionPos = pos;
+            cachedInteractionTick = now;
+            CollectInteractionCells(map, cachedInteractionCells);
+            return cachedInteractionCells;
+        }
+
         public override List<IntVec3> InteractionCells
         {
             get
@@ -182,23 +186,12 @@ namespace DigitalStorage.Components
                 if (!Spawned) return base.InteractionCells;
                 Map map = Map;
                 if (map == null) return base.InteractionCells;
-                var list = new List<IntVec3>(16);
-                CollectInteractionCells(map, list);
-                if (list.Count == 0) return base.InteractionCells;
-                return list;
+                List<IntVec3> cells = EnsureInteractionCells(map);
+                if (cells.Count == 0) return base.InteractionCells;
+                return cells;
             }
         }
 
-        /// <summary>
-        /// 动态挑一格：外圈站得下的格子里，**优先没人站着的那格**，起点按请求顺序轮转。
-        ///
-        /// <para>轮转是关键：两个同一 tick 起步的小人如果都按「离核心最近」挑，会挑到同一格
-        /// （谁也没站在那里、分数也一样）。轮转让「第 N 个来问的人」拿到第 N 格，
-        /// 于是几个小人各自占一格，视觉上就是围着核心一字排开。</para>
-        ///
-        /// <para>不判可达性（<c>reachability</c> 每次问都做一遍太贵）：挑不到路的那一格时，
-        /// 走路 toil 自己会 <c>FailOnNoPath</c>，下一个 job 重来。</para>
-        /// </summary>
         public override IntVec3 InteractionCell
         {
             get
@@ -207,8 +200,8 @@ namespace DigitalStorage.Components
                 Map map = Map;
                 if (map == null) return base.InteractionCell;
 
-                CollectInteractionCells(map, tmpInteractionCells);
-                int count = tmpInteractionCells.Count;
+                List<IntVec3> cells = EnsureInteractionCells(map);
+                int count = cells.Count;
                 if (count == 0) return base.InteractionCell;
 
                 interactionCellCursor++;
@@ -217,10 +210,10 @@ namespace DigitalStorage.Components
 
                 for (int i = 0; i < count; i++)
                 {
-                    IntVec3 cell = tmpInteractionCells[(start + i) % count];
+                    IntVec3 cell = cells[(start + i) % count];
                     if (!CellHasStandingMapPawn(map, cell)) return cell;
                 }
-                return tmpInteractionCells[start];
+                return cells[start];
             }
         }
 
@@ -478,68 +471,98 @@ namespace DigitalStorage.Components
             return 0;
         }
 
+        [ThreadStatic]
+        private static bool inRescue;
+
         /// <summary>
         /// 给"已经离开了原持有者、又塞不回去"的物品找去处。
-        ///
-        /// <para>顺序：先当**未落地**物品塞进最近的核心（这正是玩家想要的结果），
-        /// 再落到核心旁边的地面。两条都不行才返回 false —— 宁可留一条红字，
-        /// 也不能让物品变成谁都摸不到的游离状态（那样只会换来刷屏的空引用）。</para>
+        /// 排除自身并加重入保护，避免 TryStoreIgnoringFilter -> TryStore -> RescueDetachedThing 无限递归。
         /// </summary>
         private bool RescueDetachedThing(Thing t)
         {
-            if (t == null || t.Destroyed) return true;
-            if (t.Spawned) return true;
+            if (t == null || t.Destroyed || t.Spawned) return true;
             if (!Spawned || Map == null) return false;
 
             // 摘干净：原版 TryAdd 见到 holdingOwner != null 只会打一条 Warning 然后拒绝
             ThingOwner owner = t.holdingOwner;
             if (owner != null && !ReferenceEquals(owner, innerContainer)) owner.Remove(t);
 
-            Building_StorageCore core = DigitalDropRedirect.NearestUsableCore(Map, PositionHeld);
-            if (core != null && core.TryStoreIgnoringFilter(t, t.stackCount) == t.stackCount) return true;
+            Map map = Map;
+            IntVec3 pos = PositionHeld;
 
-            IntVec3 cell = (core != null) ? core.PositionHeld : PositionHeld;
-            if (cell.IsValid && GenPlace.TryPlaceThing(t, cell, Map, ThingPlaceMode.Near, out Thing _)) return true;
+            if (!inRescue)
+            {
+                inRescue = true;
+                try
+                {
+                    Building_StorageCore otherCore = FindNearestOtherUsableCore(map, pos, this);
+                    if (otherCore != null && otherCore.TryStoreIgnoringFilter(t, t.stackCount) == t.stackCount) return true;
+                    if (t.Destroyed || t.stackCount <= 0 || t.Spawned || t.ParentHolder is Building_StorageCore) return true;
+                }
+                finally
+                {
+                    inRescue = false;
+                }
+            }
+
+            if (pos.IsValid && GenPlace.TryPlaceThing(t, pos, map, ThingPlaceMode.Near, out Thing placed))
+            {
+                if (placed != null && !placed.Destroyed)
+                {
+                    CompAutoIngest.MarkWithdrawn(placed);
+                }
+                return true;
+            }
             return false;
         }
 
-        /// <summary>
-        /// <b>自动合成产物专用</b>：把未落地的物品存进核心，<b>必要时把该 def 加进核心的存储筛选</b>，
-        /// 然后再走正常入库路径。
-        ///
-        /// <para><b>为什么不是"绕过筛选"</b>：上游 2026-10-12 把 <c>innerContainer</c> 从
-        /// <c>ThingOwner&lt;Thing&gt;</c> 换成了 <see cref="Core.CoreStorageContainer"/>，而它在
-        /// <c>TryAdd</c> 里加了 <c>OwnerAllowsInsert</c>（入库开关 + 电力 + 筛选）——
-        /// 实测数据：<c>take=1 canAccept=1 added=0 ContainerType=CoreStorageContainer
-        /// AllowsInsert=False FilterAllows=False</c>。
-        /// 也就是说<b>从容器外部无论怎么写都绕不过去</b>（<c>TryAdd</c> 是 virtual，
-        /// 连 <c>base.TryAdd</c> 最终也要过 <c>CanAcceptAnyOf</c> 那条线）。</para>
-        ///
-        /// <para><b>改成"打开筛选"</b>：把这一件产物的 def 允许进筛选，再走正常
-        /// <see cref="TryStore"/> —— 这样原版管线（搬运工、资源计数、内容物面板）看到的
-        /// 都是"核心确实收这个 def"，不会出现"东西在核心里但核心说不收"的怪状态。</para>
-        ///
-        /// <para><b>口径仍然窄</b>：只有"自动合成出来的产物"走这条；玩家手工搬运、
-        /// 搬运 mod 一律照旧受筛选约束。</para>
-        /// </summary>
+        private static Building_StorageCore FindNearestOtherUsableCore(Map map, IntVec3 origin, Building_StorageCore exclude)
+        {
+            List<IHaulSource> sources = map != null && map.haulDestinationManager != null
+                ? map.haulDestinationManager.AllHaulSourcesListForReading
+                : null;
+            if (sources == null) return null;
+
+            Building_StorageCore best = null;
+            int bestDistSq = int.MaxValue;
+            for (int i = 0; i < sources.Count; i++)
+            {
+                Building_StorageCore c = sources[i] as Building_StorageCore;
+                if (c != null
+                    && !ReferenceEquals(c, exclude)
+                    && c.Spawned
+                    && !c.Destroyed
+                    && c.IsUsableNow
+                    && c.HaulDestinationEnabled
+                    && UniversalStorageCore.IsCoreOwnedByPlayer(c))
+                {
+                    int distSq = (c.Position - origin).LengthHorizontalSquared;
+                    if (best == null || distSq < bestDistSq)
+                    {
+                        best = c;
+                        bestDistSq = distSq;
+                    }
+                }
+            }
+            return best;
+        }
+
         public int TryStoreIgnoringFilter(Thing t, int count)
         {
             if (t == null || t.Destroyed || count <= 0) return 0;
-            if (!Spawned) return 0;
-            if (!haulDestinationEnabled) return 0;                 // 入库开关照旧管
-            if (t.Spawned) return 0;                               // 只处理未落地的
+            if (!Spawned || !HaulDestinationEnabled || t.Spawned) return 0;
             if (ReferenceEquals(t.holdingOwner, innerContainer)) return 0;
 
-            // ★ 关键一步：筛选不允许这个 def 就先把它允许掉（否则后面每一步都过不去）
-            bool openedFilter = false;
+            // ★ 仅当该 ThingDef 本身未被筛选允许时才临时放行，避免腐烂/污损/残血物品导致误改玩家筛选
+            bool toggledDefAllow = false;
             try
             {
                 StorageSettings st = GetStoreSettings();
-                if (st != null && st.filter != null && !st.filter.Allows(t))
+                if (st != null && st.filter != null && t.def != null && !st.filter.Allows(t.def))
                 {
                     st.filter.SetAllow(t.def, true);
-                    Notify_SettingsChanged();      // 筛选变了要重算库存
-                    openedFilter = true;
+                    Notify_SettingsChanged();
+                    toggledDefAllow = true;
                 }
             }
             catch (Exception e)
@@ -549,13 +572,17 @@ namespace DigitalStorage.Components
 
             int got = TryStore(t, count);
 
-            // 没存进去 ⇒ 把刚才那次"打开筛选"撤回去（不留副作用）
-            if (got <= 0 && openedFilter)
+            // 没存进去且刚才确实改过该 def 的白名单 ⇒ 撤回改动
+            if (got <= 0 && toggledDefAllow)
             {
                 try
                 {
                     StorageSettings st = GetStoreSettings();
-                    if (st != null && st.filter != null) { st.filter.SetAllow(t.def, false); Notify_SettingsChanged(); }
+                    if (st != null && st.filter != null && t.def != null)
+                    {
+                        st.filter.SetAllow(t.def, false);
+                        Notify_SettingsChanged();
+                    }
                 }
                 catch { /* 撤销失败无所谓，最多筛选里多一个允许项 */ }
             }
@@ -579,7 +606,18 @@ namespace DigitalStorage.Components
             innerContainer = replacement;
         }
 
-        public bool Powered => GetComp<CompPowerTrader>()?.PowerOn ?? true;
+        public bool Powered
+        {
+            get
+            {
+                if (!powerCompResolved)
+                {
+                    cachedPowerComp = GetComp<CompPowerTrader>();
+                    powerCompResolved = true;
+                }
+                return cachedPowerComp == null || cachedPowerComp.PowerOn;
+            }
+        }
 
         /// <summary>
         /// 【取出方向的唯一门】已生成、未销毁、已通电。
@@ -627,6 +665,9 @@ namespace DigitalStorage.Components
         public override void SpawnSetup(Map map, bool respawningAfterLoad)
         {
             base.SpawnSetup(map, respawningAfterLoad);
+            cachedPowerComp = GetComp<CompPowerTrader>();
+            powerCompResolved = true;
+            cachedInteractionTick = -1;
             EnsureContainer();
             GetStoreSettings();
 
@@ -659,6 +700,23 @@ namespace DigitalStorage.Components
             // 拆/毁时把内容物全部落地，避免随建筑一起消失（物品丢失）。
             if (mode == DestroyMode.Deconstruct || mode == DestroyMode.KillFinalize)
                 DropAllContents();
+
+            // 逆重飞船起飞/打包/迁移等非落地离场时，原版 Thing.DeSpawn 只摘除 IHaulSource 自身，
+            // 不会把仍在 innerContainer 中的物品从旧地图 listerHaulables 移除；若旧地图残留引用，
+            // 后续 LimboRescue 会把飞行中飞船核心里的物品误判成游离物品并强行抠出空投。
+            Map map = Map;
+            if (map != null && map.listerHaulables != null && innerContainer != null && innerContainer.Count > 0)
+            {
+                ICollection<Thing> haulables = map.listerHaulables.ThingsPotentiallyNeedingHauling();
+                if (haulables != null && haulables.Count > 0)
+                {
+                    for (int i = 0; i < innerContainer.Count; i++)
+                    {
+                        Thing item = innerContainer[i];
+                        if (item != null) haulables.Remove(item);
+                    }
+                }
+            }
 
             // 注销替身要在 base.DeSpawn 之前（那时 Map 还在），否则 allGroupsInOrder 会留一个僵尸组
             UnregisterCompatSlotGroup();

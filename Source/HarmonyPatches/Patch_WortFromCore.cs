@@ -35,23 +35,18 @@ namespace DigitalStorage.HarmonyPatches
         {
             if (__result != null) return;      // 地图上已有麦芽汁 ⇒ 原版结果照用
             if (pawn?.Map == null || barrel == null) return;
-            if (!ConsumePatchUtil.PawnMayUseCore(pawn)) return;
+            if (!UniversalStorageCore.CanPawnUseCore(pawn)) return;
 
             int need = barrel.SpaceLeftForWort;
             if (need <= 0) return;
 
+            // 纯只读查询，不在 HasJobOnThing/FindWort 探测阶段提前取出；由 StartJob 延迟物化
             Thing best = HaulSourceContents.FindBestIncludingRemote(
-                pawn.Map, null, t => t.def == ThingDefOf.Wort && !t.IsForbidden(pawn));
+                pawn.Map, null,
+                t => t.def == ThingDefOf.Wort && UniversalStorageCore.IsCoreItemReservableForPawn(t, pawn));
             if (best == null) return;
 
-            Thing placed = HaulSourceContents.ExtractToFeet(best, Mathf.Min(need, best.stackCount), pawn);
-            if (placed == null) return;
-
-            if (DigitalStorage.Settings.DigitalStorageSettings.enableDebugLog && ConsumePatchUtil.ShouldLog("WortFromCore"))
-            {
-                Log.Message("[DigitalStorage] 发酵桶从核心取麦芽汁: x" + placed.stackCount + " → " + pawn.LabelShort);
-            }
-            __result = placed;
+            __result = best;
         }
     }
 }

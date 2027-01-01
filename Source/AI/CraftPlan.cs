@@ -137,8 +137,11 @@ namespace DigitalStorage.AI
             if (mode == ModeTarget)
             {
                 targetCount = Mathf.Max(0, targetCount + n);
+                suspended = false;
                 paused = false;
+                countedTick = 0;
                 wantsWork = true;
+                CraftPVScheduler.ClearPlanBlock(this);
                 return;
             }
             if (mode != ModeCount)
@@ -167,6 +170,7 @@ namespace DigitalStorage.AI
             paused = false;
             wantsWork = true;
             countedTick = 0;      // 强制重数
+            CraftPVScheduler.ClearPlanBlock(this);
         }
 
         /// <summary>
